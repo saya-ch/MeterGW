@@ -1,0 +1,12 @@
+{
+  "name": "metergw",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Multi-tenant LLM API Gateway & Quota Metering Platform",
+  "packageManager": "pnpm@10.10.0",
+  "scripts": {
+    "infra:up": "docker compose up -d",
+    "infra:down": "docker compose down",
+    "typecheck": "pnpm -r typecheck"
+  }
+}
