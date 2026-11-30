@@ -53,7 +53,7 @@ MeterGW/
 在编写或重构任何代码时，必须严格遵守以下不变量：
 
 ### 3.1 资金与计费安全
-1. **整数微元**：所有金额与余额字段在 MySQL（`BIGINT`）、Redis 和 TypeScript（`bigint`）中统一使用**微元**（`1 元 = 1,000,000 微元`），**严禁使用浮点数**参与计费运算；HTTP JSON 序列化输出 `bigint` 时统一转为字符串，禁止直接交由原生 `JSON.stringify` 抛错。
+1. **整数微元与单价快照**：所有金额、余额与模型单价（`input_price_micros_per_1k` / `output_price_micros_per_1k`）在 MySQL（`BIGINT`）、Redis 和 TypeScript（`bigint`）中统一使用**微元**（`1 元 = 1,000,000 微元`），计费公式采用纯 `bigint` 向上取整（`(tokens * price + 999n) / 1000n`），**严禁使用浮点数**；请求预扣时锁定当次模型单价快照（中途改价不影响在途结算）；HTTP JSON 序列化输出 `bigint` 时统一转为字符串，禁止直接交由原生 `JSON.stringify` 抛错。
 2. **计费 Fail-Closed**：Redis 不可用或 Lua 执行异常时，数据面必须直接返回 `503 Service Unavailable`，**绝不允许放行无计量请求**。
 3. **Lua 严格顺序**：单次原子脚本必须严格按以下顺序执行：
    `1. 校验 RPM/TPM 滑动窗口 → 2. 校验并原子预扣余额 → 3. 写入 reserve:{reqId} 与 reserve:pending`
@@ -82,7 +82,7 @@ MeterGW/
 每次只推进**一个阶段**，完成该阶段的验收测试并由人类开发者确认后，再进入下一阶段。
 
 - **阶段 1：基础设施 + Mock LLM + Baseline 对照**
-  - 完成 `docker-compose.yml`、Prisma 5 张核心表与索引（严格对齐 `DESIGN.md` 第三章）、种子脚本。
+  - 完成 `docker-compose.yml`、Prisma 6 张核心表（含 `models` 定价与路由表）与索引（严格对齐 `DESIGN.md` 第三章）、种子脚本。
   - 实现可控 Mock LLM（独立进程运行，支持 SSE 流式吐字、自定义 TTFT/chunk 间隔、`x-mock-fail: 500`、中途断流模拟）。
   - 实现朴素 Baseline 模式（支持环境变量切换：直连 MySQL 鉴权 + 同步写日志），产出 `scripts/bench/exp1-throughput.ts` 并跑通 Baseline 数据。
 - **阶段 2：数据面热路径 + 异步结算与补偿**

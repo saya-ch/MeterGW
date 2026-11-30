@@ -74,7 +74,7 @@ flowchart LR
 
 ## 三、数据模型与索引设计
 
-### 3.1 MySQL 核心表（5 张表，金额统一用整数微元 `BIGINT`，杜绝浮点精度误差）
+### 3.1 MySQL 核心表（6 张表，金额统一用整数微元 `BIGINT`，杜绝浮点精度误差）
 
 1. **`users`**
    - `id`, `email` (UNIQUE), `password_hash`, `tenant_id`, `created_at`
@@ -83,18 +83,26 @@ flowchart LR
 3. **`api_keys`**
    - `id`, `tenant_id`, `name`, `key_prefix` (前 8 位明文便于展示), `key_hash` (UNIQUE, SHA-256), `status` (`ACTIVE`/`REVOKED`), `rpm_limit`, `tpm_limit`, `created_at`
    - 索引：`UNIQUE(key_hash)`, `INDEX(tenant_id, status)`
-4. **`ledger_entries`**（不可变计费账本）
-   - `id`, `request_id` (UNIQUE, 幂等键), `tenant_id`, `api_key_id`, `status` (`RESERVED`/`SETTLED`/`RELEASED`), `reserved_micros`, `actual_micros`, `prompt_tokens`, `completion_tokens`, `created_at`, `settled_at`
+4. **`models`**（模型定价与主备路由）
+   - `id`, `name` (UNIQUE, 如 `mock-gpt-4o-mini` / `deepseek-chat`), `primary_upstream`, `backup_upstream`, `input_price_micros_per_1k` (`BIGINT`), `output_price_micros_per_1k` (`BIGINT`), `max_tokens_cap` (`INT`, 默认 `4096`), `status` (`ACTIVE`/`DISABLED`), `updated_at`
+   - 索引：`UNIQUE(name)`
+5. **`ledger_entries`**（不可变计费账本）
+   - `id`, `request_id` (UNIQUE, 幂等键), `tenant_id`, `api_key_id`, `model`, `status` (`RESERVED`/`SETTLED`/`RELEASED`), `reserved_micros`, `actual_micros`, `prompt_tokens`, `completion_tokens`, `created_at`, `settled_at`
    - 索引：`UNIQUE(request_id)`, `INDEX(status, created_at)`（支撑超时预扣补偿扫描）
-5. **`request_logs`**（调用明细与分析）
+6. **`request_logs`**（调用明细与分析）
    - `id`, `request_id`, `tenant_id`, `api_key_id`, `model`, `upstream`, `http_status`, `ttft_ms`, `latency_ms`, `total_tokens`, `cost_micros`, `created_at`
    - 索引：**`INDEX(tenant_id, created_at DESC, id DESC)`**（专门支撑无回表深分页的游标分页与时间区间查询）
+
+**纯 `bigint` 向上取整计费公式（零浮点）**：
+- `cost_micros = (promptTokens * inputPrice + 999n) / 1000n + (completionTokens * outputPrice + 999n) / 1000n`
+- **在途单价快照**：请求预扣时即锁定本次请求的输入/输出单价并随 `reserve:{reqId}` 传递，管理员中途改价不影响已在途请求结算。
 
 ### 3.2 Redis Key 设计
 
 | Key 格式 | 结构 | TTL | 用途与一致性策略 |
 | --- | --- | --- | --- |
 | `auth:key:{keyHash}` | String (JSON / `"NULL"`) | 300s + 随机 0–60s（空值 30s） | Key 鉴权缓存；吊销/改配额时更新 DB 后主动 `DEL` |
+| `route:model:{modelName}` | String (JSON / `"NULL"`) | 300s + 随机 0–60s（空值 30s） | 模型定价与主备路由缓存；改价/下线时更新 DB 后主动 `DEL` |
 | `quota:tenant:{tenantId}` | String (整数微元) | 持久化 + DB 对账 | Lua 原子预扣与退回；余额充值时同步更新 |
 | `rl:rpm:{keyId}` | ZSet | 65s | 滑动窗口 RPM 限流 |
 | `rl:tpm:{keyId}` | ZSet | 65s | 滑动窗口 TPM 限流 |
