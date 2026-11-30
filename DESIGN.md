@@ -79,7 +79,7 @@ flowchart LR
 1. **`users`**
    - `id`, `email` (UNIQUE), `password_hash`, `tenant_id`, `created_at`
 2. **`tenants`**
-   - `id`, `name`, `balance_micros` (`BIGINT`, 1 元 = 1,000,000 微元), `version` (乐观锁版本号), `updated_at`
+   - `id`, `name`, `balance_micros` (`BIGINT`, 1 元 = 1,000,000 微元), `rpm_limit` (`INT`), `tpm_limit` (`INT`), `version` (乐观锁版本号), `updated_at`
 3. **`api_keys`**
    - `id`, `tenant_id`, `name`, `key_prefix` (前 8 位明文便于展示), `key_hash` (UNIQUE, SHA-256), `status` (`ACTIVE`/`REVOKED`), `rpm_limit`, `tpm_limit`, `created_at`
    - 索引：`UNIQUE(key_hash)`, `INDEX(tenant_id, status)`
@@ -104,8 +104,7 @@ flowchart LR
 | `auth:key:{keyHash}` | String (JSON / `"NULL"`) | 300s + 随机 0–60s（空值 30s） | Key 鉴权缓存；吊销/改配额时更新 DB 后主动 `DEL` |
 | `route:model:{modelName}` | String (JSON / `"NULL"`) | 300s + 随机 0–60s（空值 30s） | 模型定价与主备路由缓存；改价/下线时更新 DB 后主动 `DEL` |
 | `quota:tenant:{tenantId}` | String (整数微元) | 持久化 + DB 对账 | Lua 原子预扣与退回；余额充值时同步更新 |
-| `rl:rpm:{keyId}` | ZSet | 65s | 滑动窗口 RPM 限流 |
-| `rl:tpm:{keyId}` | ZSet | 65s | 滑动窗口 TPM 限流 |
+| `rl:{rpm\|tpm}:{key\|tenant}:{id}` | ZSet（对照基线）→ 双桶 String Counter（演进版） | 65s / 130s | **Key + Tenant 两级**滑动窗口 RPM/TPM 限流（Key 级防单业务打爆内部配额，Tenant 级防多 Key 绕过）；基线用 ZSet 滑动日志，演进版用 O(1) 加权滑动窗口计数器消除大 Key 与 TPM 遍历阻塞 |
 | `jwt:rt:{jti}` | String (`userId`) | 7d | Refresh Token 托管，登出或轮换即 `DEL` 主动吊销 |
 | `stream:billing` | Stream | 消费后修剪 | 异步计费结算与日志批量落库削峰 |
 
@@ -184,7 +183,7 @@ stateDiagram-v2
 
 ---
 
-## 六、5 组可量化实验（最终直接回填简历的硬核数据）
+## 六、6 组可量化实验（最终直接回填简历的硬核数据）
 
 所有实验脚本均保存在 `scripts/bench/`，确保面试前可随时一键复现：
 
@@ -204,3 +203,6 @@ stateDiagram-v2
 5. **实验 5：上游故障熔断与客户端断连取消**
    - 场景：主 Mock LLM 注入 `x-mock-fail: 500`；另起测试在收到第 2 个 SSE chunk 后强制断开连接。
    - 产出：连续失败阈值后**熔断跳开并自动切备用上游（可用率恢复）**；客户端断连后**上游毫秒级中止生成并按实际已吐 Token 结算**。
+6. **实验 6：限流算法演进对照（ZSet 滑动日志 vs O(1) 加权滑动窗口计数器）**
+   - 场景：模拟大租户高 RPM/TPM 负载（如单 Key 5,000 RPM + 变长 TPM 扣减），通过环境变量切换两套 Lua 脚本对照。
+   - 产出：通过 `MEMORY USAGE` 对比单 Key **Redis 内存占用降幅（O(N) → O(1)）**，以及高负载 TPM 限流的 **Lua 执行耗时 / P99 延迟对比**，并记录边界估算误差 Trade-off。

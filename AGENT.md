@@ -7,7 +7,7 @@
 
 ## 1. 项目定位与极简边界
 
-**MeterGW** 是一个面向多租户的 OpenAI 兼容 LLM 服务网关与配额计费平台，核心目标是落地高并发后端工程实践，并通过 5 组可复现实验产出量化结论。
+**MeterGW** 是一个面向多租户的 OpenAI 兼容 LLM 服务网关与配额计费平台，核心目标是落地高并发后端工程实践，并通过 6 组可复现实验产出量化结论。
 
 ### 明确禁止（防需求蔓延）
 - **禁止**引入第三方支付网关、复杂多级组织/RBAC 权限树、Prompt 市场、多语言国际化（i18n）。
@@ -56,7 +56,7 @@ MeterGW/
 1. **整数微元与单价快照**：所有金额、余额与模型单价（`input_price_micros_per_1k` / `output_price_micros_per_1k`）在 MySQL（`BIGINT`）、Redis 和 TypeScript（`bigint`）中统一使用**微元**（`1 元 = 1,000,000 微元`），计费公式采用纯 `bigint` 向上取整（`(tokens * price + 999n) / 1000n`），**严禁使用浮点数**；请求预扣时锁定当次模型单价快照（中途改价不影响在途结算）；HTTP JSON 序列化输出 `bigint` 时统一转为字符串，禁止直接交由原生 `JSON.stringify` 抛错。
 2. **计费 Fail-Closed**：Redis 不可用或 Lua 执行异常时，数据面必须直接返回 `503 Service Unavailable`，**绝不允许放行无计量请求**。
 3. **Lua 严格顺序**：单次原子脚本必须严格按以下顺序执行：
-   `1. 校验 RPM/TPM 滑动窗口 → 2. 校验并原子预扣余额 → 3. 写入 reserve:{reqId} 与 reserve:pending`
+   `1. 校验 Key 级与 Tenant 级两级 RPM/TPM 滑动窗口 → 2. 校验并原子预扣余额 → 3. 写入 reserve:{reqId} 与 reserve:pending`
    触发限流时返回 `429` + `Retry-After`，**不得产生预扣记录**。
 4. **预扣上限兜底**：请求未传 `max_tokens` 时，网关强制注入上限（默认 `4096`）用于预扣估算。
 5. **Exactly-Once 结算**：`stream:billing` 必须使用 Redis Stream Consumer Group（`XREADGROUP`）+ **MySQL 事务提交后再 `XACK`**；MySQL `ledger_entries` 必须以 `UNIQUE(request_id)` 保证幂等；未 ACK 消息通过 `XAUTOCLAIM` 接管，连续失败 5 次转入死信流 `stream:billing:dlq` 并递增 Prometheus 指标。
@@ -86,10 +86,10 @@ MeterGW/
   - 实现可控 Mock LLM（独立进程运行，支持 SSE 流式吐字、自定义 TTFT/chunk 间隔、`x-mock-fail: 500`、中途断流模拟）。
   - 实现朴素 Baseline 模式（支持环境变量切换：直连 MySQL 鉴权 + 同步写日志），产出 `scripts/bench/exp1-throughput.ts` 并跑通 Baseline 数据。
 - **阶段 2：数据面热路径 + 异步结算与补偿**
-  - 实现 API Key Redis 缓存（穿透/击穿/雪崩/主动失效）。
-  - 实现 Redis Lua 原子限流 + 预扣 + `reserve:pending` 记录。
+  - 实现 API Key / Model 路由 Redis 缓存（穿透/击穿/雪崩/主动失效）。
+  - 实现 Redis Lua 原子限流（支持 ZSet 滑动日志基线与 O(1) 加权滑动窗口计数器切换）+ 预扣 + `reserve:pending` 记录。
   - 实现 `stream:billing` Consumer Group Worker、MySQL 事务幂等结算、DLQ 与 30s 超时预扣补偿巡检。
-  - 验收：复跑**实验 1**（对比 Baseline）与**实验 2**（`scripts/bench/exp2-concurrency-billing.ts`：余额仅够 10 次、200 并发压测 + Worker `kill -9` 恢复验证）。
+  - 验收：复跑**实验 1**（对比 Baseline）、**实验 2**（`scripts/bench/exp2-concurrency-billing.ts`：余额仅够 10 次、200 并发压测 + Worker `kill -9` 恢复验证）与**实验 6**（`scripts/bench/exp6-ratelimit-evolution.ts`：ZSet 滑动日志 vs 加权窗口内存与 P99 对照）。
 - **阶段 3：SSE 代理硬核能力 + 熔断 + 优雅停机**
   - 升级为 `undici` Keep-Alive 连接池 + 分层超时（连接 / TTFT / 流式空闲）。
   - 实现 SSE 背压控制、`AbortController` 断连取消、主备熔断器状态机（`CLOSED/OPEN/HALF_OPEN`）、优雅停机与 `/metrics` 指标。
