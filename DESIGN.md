@@ -64,11 +64,12 @@ flowchart LR
 
 ### 关键请求生命周期（数据面）
 1. **接入与追踪**：生成/透传 `X-Request-Id`，贯穿结构化日志、上游请求、异步队列与 MySQL 账本。
-2. **缓存鉴权**：对 `Authorization: Bearer <key>` 计算 SHA-256，先查 Redis `auth:key:{hash}`；未命中回源 MySQL 并回填缓存（随机 TTL 防雪崩；非法 Key 缓存短时 `NULL` 防穿透；并发回源加轻量互斥防击穿）。
+2. **缓存鉴权与能力校验（Fail-Fast）**：对 `Authorization: Bearer <key>` 计算 SHA-256，先查 Redis `auth:key:{hash}`；未命中回源 MySQL 并回填缓存（随机 TTL 防雪崩；非法 Key 缓存短时 `NULL` 防穿透；并发回源加轻量互斥防击穿）。随后查询 `route:model:{modelName}`，在进入限流与预扣前完成**硬边界与能力 Fail-Fast 校验**：若 `estimated_prompt_tokens + max_tokens > context_window_tokens` 或客户端传入了模型 `capabilities` 不支持的参数（如非法 `reasoning_effort` 档位），直接返回 `400`，不消耗限流配额与上游连接。
 3. **原子限流与预扣**：执行 Redis Lua 脚本，在单次原子操作内校验 RPM/TPM 滑动窗口，并按 `max_tokens` 预估额度扣减租户可用余额（防并发透支），记录 `RESERVED` 状态。
-4. **流式代理与容错**：通过 `undici` Keep-Alive 连接池请求上游（区分连接超时、TTFT 首字超时、流式空闲超时）；主节点连续失败触发熔断器自动切换备用上游。
+4. **流式代理、亲和路由与容错**：读取 `X-Session-Id`（缺省时对首条 system prompt 前缀哈希），在健康上游集合中采用 **Rendezvous Hash（最高随机权重一致性哈希）** 稳定路由到同一上游节点，最大化上游 **Prefix KV Cache / Prompt Cache** 命中率；通过 `undici` Keep-Alive 连接池（上游支持时启用 HTTP/2 多路复用）请求上游，区分连接超时、TTFT 首字超时与流式空闲超时；首选节点熔断（`OPEN`）时自动顺延漂移到次优健康节点。
 5. **背压与断连保护**：向客户端转发 SSE chunk 时检查 `res.write()` 返回值，触发背压时暂停上游流读取等待 `drain`；客户端提前断连时触发 `AbortController.abort()` 立即中止上游生成并按已产出 Token 结算。
-6. **异步结算与补偿**：将 `{ requestId, tenantId, reservedMicros, actualMicros, status }` 写入 Redis 异步队列，Worker 批量消费并在 MySQL 事务中以 `request_id` 唯一索引保障 Exactly-Once 多退少补；后台巡检任务定期回收超时未结算的 `RESERVED` 预扣单。
+6. **异步结算与补偿**：兼容上游返回的 `prompt_tokens_details.cached_tokens` 折价计费，将 `{ requestId, tenantId, reservedMicros, actualMicros, status }` 写入 Redis 异步队列，Worker 批量消费并在 MySQL 事务中以 `request_id` 唯一索引保障 Exactly-Once 多退少补；后台巡检任务定期回收超时未结算的 `RESERVED` 预扣单。
+7. **无状态水平扩展**：数据面不保留进程内鉴权/余额状态（全外置 Redis + MySQL），单实例扛千级并发 SSE，前置负载均衡水平扩展多实例即可线性突破万级并发。
 
 ---
 
@@ -83,28 +84,36 @@ flowchart LR
 3. **`api_keys`**
    - `id`, `tenant_id`, `name`, `key_prefix` (前 8 位明文便于展示), `key_hash` (UNIQUE, SHA-256), `status` (`ACTIVE`/`REVOKED`), `rpm_limit`, `tpm_limit`, `created_at`
    - 索引：`UNIQUE(key_hash)`, `INDEX(tenant_id, status)`
-4. **`models`**（模型定价与主备路由）
-   - `id`, `name` (UNIQUE, 如 `mock-gpt-4o-mini` / `deepseek-chat`), `primary_upstream`, `backup_upstream`, `input_price_micros_per_1k` (`BIGINT`), `output_price_micros_per_1k` (`BIGINT`), `max_tokens_cap` (`INT`, 默认 `4096`), `status` (`ACTIVE`/`DISABLED`), `updated_at`
+4. **`models`**（模型定价、能力与多上游路由）
+   - `id`, `name` (UNIQUE, 如 `mock-gpt-4o-mini` / `deepseek-chat`), `upstreams` (`JSON` 有序上游节点列表，供 Rendezvous Hash 亲和路由与熔断漂移), `context_window_tokens` (`INT`, 最大上下文窗口), `max_output_tokens` (`INT`, 最大输出上限，默认 `4096`), `capabilities` (`JSON`, 如 `{ streaming, tools, vision, prompt_cache, reasoning: { supported, efforts } }`), `input_price_micros_per_1k` (`BIGINT`), `cached_input_price_micros_per_1k` (`BIGINT`, Prompt Cache 命中输入单价), `output_price_micros_per_1k` (`BIGINT`), `status` (`ACTIVE`/`DISABLED`), `updated_at`
    - 索引：`UNIQUE(name)`
+   - 参数分层原则：硬边界与计费字段用强类型列；易变的模型能力矩阵（含思考档位）存 `capabilities JSON`（避免频繁 `ALTER TABLE`）；常规推理参数（`temperature`、`top_p`、`stop` 等）仅做范围校验后白名单透传。
 5. **`ledger_entries`**（不可变计费账本）
-   - `id`, `request_id` (UNIQUE, 幂等键), `tenant_id`, `api_key_id`, `model`, `status` (`RESERVED`/`SETTLED`/`RELEASED`), `reserved_micros`, `actual_micros`, `prompt_tokens`, `completion_tokens`, `created_at`, `settled_at`
+   - `id`, `request_id` (UNIQUE, 幂等键), `tenant_id`, `api_key_id`, `model`, `status` (`RESERVED`/`SETTLED`/`RELEASED`), `reserved_micros`, `actual_micros`, `prompt_tokens`, `cached_prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `created_at`, `settled_at`
    - 索引：`UNIQUE(request_id)`, `INDEX(status, created_at)`（支撑超时预扣补偿扫描）
 6. **`request_logs`**（调用明细与分析）
-   - `id`, `request_id`, `tenant_id`, `api_key_id`, `model`, `upstream`, `http_status`, `ttft_ms`, `latency_ms`, `total_tokens`, `cost_micros`, `created_at`
+   - `id`, `request_id`, `tenant_id`, `api_key_id`, `model`, `upstream`, `http_status`, `ttft_ms`, `latency_ms`, `total_tokens`, `cached_prompt_tokens`, `reasoning_tokens`, `cost_micros`, `created_at`
    - 索引：**`INDEX(tenant_id, created_at DESC, id DESC)`**（专门支撑无回表深分页的游标分页与时间区间查询）
 
-**纯 `bigint` 向上取整计费公式（零浮点）**：
-- `cost_micros = (promptTokens * inputPrice + 999n) / 1000n + (completionTokens * outputPrice + 999n) / 1000n`
-- **在途单价快照**：请求预扣时即锁定本次请求的输入/输出单价并随 `reserve:{reqId}` 传递，管理员中途改价不影响已在途请求结算。
+**纯 `bigint` 向上取整计费公式（零浮点，支持 Prompt Cache 折价）**：
+- `uncachedPrompt = max(0n, promptTokens - cachedPromptTokens)`
+- `cost_micros = (uncachedPrompt * inputPrice + 999n) / 1000n + (cachedPromptTokens * cachedInputPrice + 999n) / 1000n + (completionTokens * outputPrice + 999n) / 1000n`
+- **在途单价快照**：请求预扣时即锁定本次请求的输入/缓存输入/输出单价并随 `reserve:{reqId}` 传递，管理员中途改价不影响已在途请求结算。
 
-### 3.2 Redis Key 设计
+### 3.2 Redis Key 设计（原生兼容 Redis Cluster）
+
+> **Cluster 分片防坑（Hash Tag）**：Redis Cluster 中单次 Lua 脚本操作的多 Key 必须落入同一个 Hash Slot（16384 槽），否则触发 `CROSSSLOT`。凡同租户参与同一次 Lua 原子执行的 Key 统一携带 Hash Tag **`{t:<tenantId>}`**，确保单机开发与未来迁移 Redis Cluster 代码零改动。
 
 | Key 格式 | 结构 | TTL | 用途与一致性策略 |
 | --- | --- | --- | --- |
 | `auth:key:{keyHash}` | String (JSON / `"NULL"`) | 300s + 随机 0–60s（空值 30s） | Key 鉴权缓存；吊销/改配额时更新 DB 后主动 `DEL` |
-| `route:model:{modelName}` | String (JSON / `"NULL"`) | 300s + 随机 0–60s（空值 30s） | 模型定价与主备路由缓存；改价/下线时更新 DB 后主动 `DEL` |
-| `quota:tenant:{tenantId}` | String (整数微元) | 持久化 + DB 对账 | Lua 原子预扣与退回；余额充值时同步更新 |
-| `rl:{rpm\|tpm}:{key\|tenant}:{id}` | ZSet（对照基线）→ 双桶 String Counter（演进版） | 65s / 130s | **Key + Tenant 两级**滑动窗口 RPM/TPM 限流（Key 级防单业务打爆内部配额，Tenant 级防多 Key 绕过）；基线用 ZSet 滑动日志，演进版用 O(1) 加权滑动窗口计数器消除大 Key 与 TPM 遍历阻塞 |
+| `route:model:{modelName}` | String (JSON / `"NULL"`) | 300s + 随机 0–60s（空值 30s） | 模型定价、能力与多上游路由缓存；改价/下线时更新 DB 后主动 `DEL` |
+| `quota:{t:<tenantId>}` | String (整数微元) | 持久化 + DB 对账 | Lua 原子预扣与退回；余额充值时同步更新 |
+| `rl:{rpm\|tpm}:tenant:{t:<tenantId>}` | ZSet（基线）→ 双桶 Counter（演进） | 65s / 130s | Tenant 级滑动窗口限流（防多 Key 绕过） |
+| `rl:{rpm\|tpm}:key:{t:<tenantId>}:{keyId}` | ZSet（基线）→ 双桶 Counter（演进） | 65s / 130s | Key 级滑动窗口限流（隔离单业务爆炸半径），与同租户 Key 共享 `{t:<tenantId>}` Slot |
+| `reserve:{t:<tenantId>}:{reqId}` | Hash | 180s | 记录单笔预扣金额与单价快照，供结算/超时退回 |
+| `reserve:pending:{t:<tenantId>}` | ZSet | 持久 | 按过期时间戳记录待结算预扣单，支撑崩溃补偿巡检 |
+| `lock:quota:{t:<tenantId>}` / `lock:reconcile` | String (`ownerToken`) | 3s / 25s | 分布式锁（`SET NX PX` + Lua 校验 `ownerToken` 释放防误删），仅作防惊群/防重复巡检，资金正确性由 MySQL 唯一索引与事务兜底 |
 | `jwt:rt:{jti}` | String (`userId`) | 7d | Refresh Token 托管，登出或轮换即 `DEL` 主动吊销 |
 | `stream:billing` | Stream | 消费后修剪 | 异步计费结算与日志批量落库削峰 |
 
@@ -135,7 +144,7 @@ stateDiagram-v2
 | **F1. Lua 预扣成功，但发上游前或流式中 Gateway 崩溃** | Redis 已扣款，但 `stream:billing` 无结算事件，预扣额度永久冻死 | Lua 预扣脚本内**同一次原子执行**：`DECRBY quota` + `HSET reserve:{reqId}` + `ZADD reserve:pending <expireAt> <reqId>`（默认 120s 过期）。后台补偿巡检每 30s 扫描到期项：查 MySQL `ledger_entries` 若不存在，则原子退回 Redis 余额、清理 `reserve:{reqId}` 并在 MySQL 幂等写入 `RELEASED`。 |
 | **F2. 实际消耗 `actual > reserved`** | 预扣低估导致差额透支 | 预扣按 `prompt_tokens + max_tokens` 估算（未传 `max_tokens` 时网关强制注入上限 `4096`）。若仍出现 `actual > reserved`，MySQL 事务按实际扣减并同步 `DECRBY` Redis 差额；余额若短暂微负，下一次请求预扣直接返回 `402` 拦截，阻断透支扩大。 |
 | **F3. Worker 消费中途崩溃或 MySQL 瞬断** | 账单漏落库或重复结算 | `stream:billing` 采用 **Consumer Group (`XREADGROUP`) + 事务提交后 `XACK`**。未 ACK 消息由 `XAUTOCLAIM` 接管重试；MySQL 凭 `UNIQUE(request_id)` 保证重复消费幂等忽略；连续失败 5 次转入死信流 `stream:billing:dlq` 并递增 `metergw_billing_dlq_total`。 |
-| **F4. Redis 重启/Key 丢失导致 `quota` 缺失** | 余额缓存为空或与 DB 漂移 | 数据面先 Fail-Closed 返回 `503`；首次重建 `quota:tenant:{id}` 时加分布式短锁（`SET lock:quota:{id} NX PX 3000`）单飞读取 MySQL `tenants.balance_micros` 并扣除当前活跃 `reserve:pending` 总额回填。 |
+| **F4. Redis 重启/主从异步切换导致 `quota` 缺失或锁失效** | 余额缓存为空、短暂丢预扣或主从切主锁失效 | 数据面先 Fail-Closed 返回 `503`；重建 `quota:{t:<tenantId>}` 时加分布式短锁（`SET lock:quota:{t:<tenantId>} <ownerToken> NX PX 3000`，Lua 校验 `ownerToken` 释放）单飞读取 MySQL `tenants.balance_micros` 并扣除活跃 `reserve:pending` 总额回填。**主从异步复制边界**：分布式锁仅用于降压/防重复巡检，资金最终正确性永远由 MySQL `UNIQUE(request_id)` 与事务乐观锁兜底。 |
 
 ### 4.3 流式代理（SSE）、背压与上游容错失败路径
 

@@ -55,17 +55,17 @@ MeterGW/
 ### 3.1 资金与计费安全
 1. **整数微元与单价快照**：所有金额、余额与模型单价（`input_price_micros_per_1k` / `output_price_micros_per_1k`）在 MySQL（`BIGINT`）、Redis 和 TypeScript（`bigint`）中统一使用**微元**（`1 元 = 1,000,000 微元`），计费公式采用纯 `bigint` 向上取整（`(tokens * price + 999n) / 1000n`），**严禁使用浮点数**；请求预扣时锁定当次模型单价快照（中途改价不影响在途结算）；HTTP JSON 序列化输出 `bigint` 时统一转为字符串，禁止直接交由原生 `JSON.stringify` 抛错。
 2. **计费 Fail-Closed**：Redis 不可用或 Lua 执行异常时，数据面必须直接返回 `503 Service Unavailable`，**绝不允许放行无计量请求**。
-3. **Lua 严格顺序**：单次原子脚本必须严格按以下顺序执行：
-   `1. 校验 Key 级与 Tenant 级两级 RPM/TPM 滑动窗口 → 2. 校验并原子预扣余额 → 3. 写入 reserve:{reqId} 与 reserve:pending`
-   触发限流时返回 `429` + `Retry-After`，**不得产生预扣记录**。
-4. **预扣上限兜底**：请求未传 `max_tokens` 时，网关强制注入上限（默认 `4096`）用于预扣估算。
+3. **Lua 严格顺序与 Cluster Hash Tag**：所有同租户参与同一次 Lua 原子执行的 Key 必须统一携带 Redis Cluster Hash Tag **`{t:<tenantId>}`**（防止 `CROSSSLOT`）。单次原子脚本必须严格按以下顺序执行：
+   `1. 校验 Key 级与 Tenant 级两级 RPM/TPM 滑动窗口 → 2. 校验并原子预扣余额 → 3. 写入 reserve:{t:<tenantId>}:{reqId} 与 reserve:pending:{t:<tenantId>}`
+   触发限流时返回 `429` + `Retry-After`，**不得产生预扣记录**；分布式锁释放必须通过 Lua 校验 `ownerToken` 防误删。
+4. **上下文与预扣上限兜底**：进入限流与预扣前必须先校验 `models.context_window_tokens` 与 `capabilities`（超上下文窗口或非法 `reasoning_effort` 等参数直接 `400` Fail-Fast）；请求未传 `max_tokens` 时，网关按 `models.max_output_tokens`（默认 `4096`）作为预扣上限估算。
 5. **Exactly-Once 结算**：`stream:billing` 必须使用 Redis Stream Consumer Group（`XREADGROUP`）+ **MySQL 事务提交后再 `XACK`**；MySQL `ledger_entries` 必须以 `UNIQUE(request_id)` 保证幂等；未 ACK 消息通过 `XAUTOCLAIM` 接管，连续失败 5 次转入死信流 `stream:billing:dlq` 并递增 Prometheus 指标。
 
 ### 3.2 流式代理（SSE）与容错语义
 1. **响应协议不可逆**：一旦向客户端写出 HTTP `200` 及首个 SSE chunk，**严禁重试或切换备用上游**；若上游中途断流，必须写入标准 SSE error 事件（携带 `request_id`）后结束响应，并全额 `RELEASED` 退回预扣。
 2. **客户端断连即时止损**：监听 `res.on('close')` 且 `!res.writableEnded`，立即触发 `AbortController.abort()` 切断上游 `undici` 请求；按已转发给客户端的累计 token 结算，**不计入**上游熔断失败。
 3. **背压防 OOM**：每次转发 SSE chunk 必须检查 `res.write()` 返回值；返回 `false` 时立即暂停上游流读取并启动 `BACKPRESSURE_TIMEOUT_MS`（10s）计时器，`drain` 后恢复，超时强制 `res.destroy()` + 中止上游（不计入熔断失败）。
-4. **熔断器隔离**：仅上游连接失败、TTFT 超时、429/5xx、流中途报错计入熔断失败；客户端 4xx、客户端主动断连、慢客户端背压超时**均不计入**熔断失败。
+4. **熔断器隔离与会话亲和路由**：仅上游连接失败、TTFT 超时、429/5xx、流中途报错计入熔断失败；客户端 4xx、客户端主动断连、慢客户端背压超时**均不计入**熔断失败。多上游选路必须支持基于 `X-Session-Id`（缺省取 system prompt 前缀哈希）的 **Rendezvous Hash 会话亲和路由**以保上游 KV Cache 命中，仅在首选节点熔断 `OPEN` 时顺延漂移到次优健康节点。
 
 ### 3.3 缓存、鉴权与前后端安全
 1. **无 L1 鉴权缓存**：API Key 仅使用 Redis 缓存（`auth:key:{sha256}`），**禁止在 Node.js 进程内存中做 L1 缓存**，避免多实例吊销不一致；入口先校验 `mgw_` 前缀格式，非法直接 `401`；空值缓存 `"NULL"` 30s；回源使用进程内 Singleflight 防击穿；TTL 加 `0–60s` 随机抖动防雪崩。
