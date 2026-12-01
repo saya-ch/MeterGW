@@ -113,6 +113,7 @@ flowchart LR
 | `rl:{rpm\|tpm}:key:{t:<tenantId>}:{keyId}` | ZSet（基线）→ 双桶 Counter（演进） | 65s / 130s | Key 级滑动窗口限流（隔离单业务爆炸半径），与同租户 Key 共享 `{t:<tenantId>}` Slot |
 | `reserve:{t:<tenantId>}:{reqId}` | Hash | 180s | 记录单笔预扣金额与单价快照，供结算/超时退回 |
 | `reserve:pending:{t:<tenantId>}` | ZSet | 持久 | 按过期时间戳记录待结算预扣单，支撑崩溃补偿巡检 |
+| `reserve:active_tenants` | Set | 持久 | 登记存在未结算预扣单的 `tenantId`（预扣后独立 `SADD`，不进租户 Lua 防跨槽），供巡检精准遍历而非全库 `SCAN` |
 | `lock:quota:{t:<tenantId>}` / `lock:reconcile` | String (`ownerToken`) | 3s / 25s | 分布式锁（`SET NX PX` + Lua 校验 `ownerToken` 释放防误删），仅作防惊群/防重复巡检，资金正确性由 MySQL 唯一索引与事务兜底 |
 | `jwt:rt:{jti}` | String (`userId`) | 7d | Refresh Token 托管，登出或轮换即 `DEL` 主动吊销 |
 | `stream:billing` | Stream | 消费后修剪 | 异步计费结算与日志批量落库削峰 |
@@ -141,9 +142,9 @@ stateDiagram-v2
 
 | 失败场景 | 风险 | 精确处理与恢复机制 |
 | --- | --- | --- |
-| **F1. Lua 预扣成功，但发上游前或流式中 Gateway 崩溃** | Redis 已扣款，但 `stream:billing` 无结算事件，预扣额度永久冻死 | Lua 预扣脚本内**同一次原子执行**：`DECRBY quota` + `HSET reserve:{reqId}` + `ZADD reserve:pending <expireAt> <reqId>`（默认 120s 过期）。后台补偿巡检每 30s 扫描到期项：查 MySQL `ledger_entries` 若不存在，则原子退回 Redis 余额、清理 `reserve:{reqId}` 并在 MySQL 幂等写入 `RELEASED`。 |
+| **F1. Lua 预扣成功，但发上游前或流式中 Gateway 崩溃** | Redis 已扣款，但 `stream:billing` 无结算事件，预扣额度永久冻死 | Lua 预扣脚本内**同一次原子执行**：`DECRBY quota` + `HSET reserve:{t:id}:{reqId}` + `ZADD reserve:pending:{t:id} <expireAt> <reqId>`（默认 120s 过期），随后独立 `SADD reserve:active_tenants <tenantId>`。后台补偿巡检每 30s 通过 `SMEMBERS reserve:active_tenants` 精准扫描到期项：查 MySQL `ledger_entries` 若不存在，则执行原子 Lua（先校验 `EXISTS reserve:{t:id}:{reqId}`）退回 Redis 余额、清理预扣记录并在 MySQL 幂等写入 `RELEASED`；租户 pending 归零后顺手 `SREM`。 |
 | **F2. 实际消耗 `actual > reserved`** | 预扣低估导致差额透支 | 预扣按 `prompt_tokens + max_tokens` 估算（未传 `max_tokens` 时网关强制注入上限 `4096`）。若仍出现 `actual > reserved`，MySQL 事务按实际扣减并同步 `DECRBY` Redis 差额；余额若短暂微负，下一次请求预扣直接返回 `402` 拦截，阻断透支扩大。 |
-| **F3. Worker 消费中途崩溃或 MySQL 瞬断** | 账单漏落库或重复结算 | `stream:billing` 采用 **Consumer Group (`XREADGROUP`) + 事务提交后 `XACK`**。未 ACK 消息由 `XAUTOCLAIM` 接管重试；MySQL 凭 `UNIQUE(request_id)` 保证重复消费幂等忽略；连续失败 5 次转入死信流 `stream:billing:dlq` 并递增 `metergw_billing_dlq_total`。 |
+| **F3. Worker 消费中途崩溃或 MySQL 瞬断** | 账单漏落库、重复扣费或重复退差（凭空印钱） | `stream:billing` 采用 **Consumer Group (`XREADGROUP`)** + **严格两道幂等闸门**：① 先提交 MySQL 事务（插入 `ledger_entries` 凭 `UNIQUE(request_id)` 判重 + 更新 `tenants.balance_micros`）；② 仅首次落库成功时，执行 Redis 结算 Lua（**先校验 `EXISTS reserve:{t:id}:{reqId}`**，存在才原子退/扣差额并删预扣单，否则跳过）；③ 最后 `XACK`。未 ACK 消息由 `XAUTOCLAIM` 接管重试，连续失败 5 次转入死信流 `stream:billing:dlq` 并递增 `metergw_billing_dlq_total`。 |
 | **F4. Redis 重启/主从异步切换导致 `quota` 缺失或锁失效** | 余额缓存为空、短暂丢预扣或主从切主锁失效 | 数据面先 Fail-Closed 返回 `503`；重建 `quota:{t:<tenantId>}` 时加分布式短锁（`SET lock:quota:{t:<tenantId>} <ownerToken> NX PX 3000`，Lua 校验 `ownerToken` 释放）单飞读取 MySQL `tenants.balance_micros` 并扣除活跃 `reserve:pending` 总额回填。**主从异步复制边界**：分布式锁仅用于降压/防重复巡检，资金最终正确性永远由 MySQL `UNIQUE(request_id)` 与事务乐观锁兜底。 |
 
 ### 4.3 流式代理（SSE）、背压与上游容错失败路径

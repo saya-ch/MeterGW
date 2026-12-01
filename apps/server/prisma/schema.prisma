@@ -1,0 +1,184 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// =========================================================================
+// MeterGW 6 张核心表（严格对齐 DESIGN.md 第 3.1 节）
+// 金额与单价统一使用 BIGINT 整数微元（1 元 = 1,000,000 微元），严禁浮点运算
+// =========================================================================
+
+enum ApiKeyStatus {
+  ACTIVE
+  REVOKED
+}
+
+enum ModelStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum LedgerStatus {
+  RESERVED
+  SETTLED
+  RELEASED
+}
+
+model Tenant {
+  id            Int      @id @default(autoincrement())
+  name          String   @db.VarChar(100)
+  // 账户余额（微元），是资金最终正确的权威账；Redis quota 仅作缓存，崩塌后从此处重建
+  balanceMicros BigInt   @default(0) @map("balance_micros")
+  // 租户级 RPM 上限：防止多 API Key 各自限流叠加后绕过租户总额度
+  rpmLimit      Int      @default(600) @map("rpm_limit")
+  // 租户级 TPM 上限，同上
+  tpmLimit      Int      @default(200000) @map("tpm_limit")
+  // MySQL 事务乐观锁版本号，兜底 Redis 分布式锁失效时的并发超扣
+  version       Int      @default(0)
+  updatedAt     DateTime @updatedAt @map("updated_at")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  // 一个租户下可有多个登录用户、API Key、账本条目与请求日志
+  users         User[]
+  apiKeys       ApiKey[]
+  ledgerEntries LedgerEntry[]
+  requestLogs   RequestLog[]
+
+  @@map("tenants")
+}
+
+model User {
+  id           Int      @id @default(autoincrement())
+  // 唯一邮箱作为登录标识（191 字节以兼容 utf8mb4 下的索引长度限制）
+  email        String   @unique @db.VarChar(191)
+  // bcrypt/argon2 哈希，绝不存明文
+  passwordHash String   @map("password_hash") @db.VarChar(255)
+  tenantId     Int      @map("tenant_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  // 支撑按租户查用户列表；归属租户的数据查询均需带 tenantId 防越权
+  @@index([tenantId])
+  @@map("users")
+}
+
+model ApiKey {
+  id        Int          @id @default(autoincrement())
+  tenantId  Int          @map("tenant_id")
+  // 用户可见的密钥名，仅用于管理展示
+  name      String       @db.VarChar(100)
+  // 前 8 位明文前缀，便于控制台展示「sk-xxxx…」而不泄露完整密钥
+  keyPrefix String       @map("key_prefix") @db.VarChar(16)
+  // SHA-256(key) 作为唯一索引：完整明文 Key 不落库；鉴权时先算哈希再查 Redis/DB
+  keyHash   String       @unique @map("key_hash") @db.Char(64)
+  // REVOKED 时鉴权缓存需主动失效，保证吊销立即生效
+  status    ApiKeyStatus @default(ACTIVE)
+  // Key 级限流，与 Tenant 级限流构成两级闸门（均在同一 Lua 中校验）
+  rpmLimit  Int          @default(120) @map("rpm_limit")
+  tpmLimit  Int          @default(60000) @map("tpm_limit")
+  createdAt DateTime     @default(now()) @map("created_at")
+
+  tenant        Tenant        @relation(fields: [tenantId], references: [id])
+  ledgerEntries LedgerEntry[]
+  requestLogs   RequestLog[]
+
+  // 支撑「查某租户下所有 ACTIVE Key」的鉴权回填与控制台列表
+  @@index([tenantId, status])
+  @@map("api_keys")
+}
+
+model ModelConfig {
+  id                        Int         @id @default(autoincrement())
+  // 模型名即 OpenAI 兼容接口的 model 字段值（如 mock-gpt-4o-mini、deepseek-chat）
+  name                      String      @unique @db.VarChar(100)
+  // 有序上游节点 URL 列表，供 Rendezvous Hash 会话亲和路由与熔断漂移使用
+  upstreams                 Json
+  // 硬边界：prompt + max_tokens 超限直接 400 Fail-Fast，不消耗限流配额
+  contextWindowTokens       Int         @default(128000) @map("context_window_tokens")
+  // 硬边界：客户端 max_tokens 上限，未传时网关强制注入此默认值用于预扣估算
+  maxOutputTokens           Int         @default(4096) @map("max_output_tokens")
+  // 易变能力矩阵：{ streaming, tools, vision, prompt_cache, reasoning: { supported, efforts } }
+  // 存 JSON 避免频繁 ALTER TABLE；常规推理参数白名单透传，不做列存储
+  capabilities              Json
+  // 单价均为「微元 / 1K tokens」，结算时用整数向上取整（(x*price+999)/1000）
+  inputPriceMicrosPer1k     BigInt      @map("input_price_micros_per_1k")
+  // Prompt Cache 命中部分按折价单价计费
+  cachedInputPriceMicrosPer1k BigInt    @map("cached_input_price_micros_per_1k")
+  outputPriceMicrosPer1k    BigInt      @map("output_price_micros_per_1k")
+  // DISABLED 后立即停止路由；路由缓存需同步失效
+  status                    ModelStatus @default(ACTIVE)
+  // 改价/改能力后更新，注意在途请求使用预扣时的单价快照，不受改价影响
+  updatedAt                 DateTime    @updatedAt @map("updated_at")
+
+  @@map("models")
+}
+
+model LedgerEntry {
+  id                 BigInt       @id @default(autoincrement())
+  // 幂等键：Worker 凭此唯一索引保证结算 Exactly-Once，重复消费直接跳过
+  requestId          String       @unique @map("request_id") @db.VarChar(64)
+  tenantId           Int          @map("tenant_id")
+  apiKeyId           Int          @map("api_key_id")
+  model              String       @db.VarChar(100)
+  // RESERVED=预扣在途 / SETTLED=按实际 usage 结算 / RELEASED=失败全额退回
+  status             LedgerStatus
+  // 预扣金额（微元），按 prompt + max_tokens 估算锁定
+  reservedMicros     BigInt       @map("reserved_micros")
+  // 实际结算金额（微元）；结算时多退少补：差额 = reserved - actual
+  actualMicros       BigInt       @default(0) @map("actual_micros")
+  promptTokens       Int          @default(0) @map("prompt_tokens")
+  // Prompt Cache 命中的输入 token 数，享受折价单价
+  cachedPromptTokens Int          @default(0) @map("cached_prompt_tokens")
+  completionTokens   Int          @default(0) @map("completion_tokens")
+  // 推理模型思考 token 数（计费与分析用，按输出单价计入）
+  reasoningTokens    Int          @default(0) @map("reasoning_tokens")
+  createdAt          DateTime     @default(now()) @map("created_at")
+  settledAt          DateTime?    @map("settled_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  apiKey ApiKey @relation(fields: [apiKeyId], references: [id])
+
+  // 支撑超时预扣补偿巡检（按 status + 时间扫到期 RESERVED 单）与按租户账单对账
+  @@index([status, createdAt])
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@map("ledger_entries")
+}
+
+model RequestLog {
+  id                 BigInt   @id @default(autoincrement())
+  // 与账本关联的同一请求 ID（非唯一：客户端断开等场景可能有多条明细）
+  requestId          String   @map("request_id") @db.VarChar(64)
+  tenantId           Int      @map("tenant_id")
+  apiKeyId           Int      @map("api_key_id")
+  model              String   @db.VarChar(100)
+  // 实际命中的上游节点 URL，用于分析会话亲和命中率与故障漂移
+  upstream           String   @db.VarChar(191)
+  // 最终响应状态；客户端主动断连记为 499，上游失败为 502/503
+  httpStatus         Int      @map("http_status")
+  // 首 token 时延（毫秒），流式场景核心 SLO 指标
+  ttftMs             Int      @default(0) @map("ttft_ms")
+  // 端到端总时延（毫秒）
+  latencyMs          Int      @default(0) @map("latency_ms")
+  totalTokens        Int      @default(0) @map("total_tokens")
+  // 单独列出缓存命中 token，便于分析 Cache 命中率及折价效果
+  cachedPromptTokens Int      @default(0) @map("cached_prompt_tokens")
+  reasoningTokens    Int      @default(0) @map("reasoning_tokens")
+  // 本次调用实际计费金额（微元），与账本 actual_micros 对账
+  costMicros         BigInt   @default(0) @map("cost_micros")
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  apiKey ApiKey @relation(fields: [apiKeyId], references: [id])
+
+  // 核心复合索引：专门支撑无回表深分页的 (created_at, id) 游标分页（实验 4）
+  // 同时覆盖「按租户 + 时间区间」的明细查询，避免 OFFSET 随深度线性劣化
+  @@index([tenantId, createdAt(sort: Desc), id(sort: Desc)])
+  // 支撑按 request_id 快速定位同一请求的全部明细
+  @@index([requestId])
+  @@map("request_logs")
+}

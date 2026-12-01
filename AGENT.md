@@ -59,7 +59,7 @@ MeterGW/
    `1. 校验 Key 级与 Tenant 级两级 RPM/TPM 滑动窗口 → 2. 校验并原子预扣余额 → 3. 写入 reserve:{t:<tenantId>}:{reqId} 与 reserve:pending:{t:<tenantId>}`
    触发限流时返回 `429` + `Retry-After`，**不得产生预扣记录**；分布式锁释放必须通过 Lua 校验 `ownerToken` 防误删。
 4. **上下文与预扣上限兜底**：进入限流与预扣前必须先校验 `models.context_window_tokens` 与 `capabilities`（超上下文窗口或非法 `reasoning_effort` 等参数直接 `400` Fail-Fast）；请求未传 `max_tokens` 时，网关按 `models.max_output_tokens`（默认 `4096`）作为预扣上限估算。
-5. **Exactly-Once 结算**：`stream:billing` 必须使用 Redis Stream Consumer Group（`XREADGROUP`）+ **MySQL 事务提交后再 `XACK`**；MySQL `ledger_entries` 必须以 `UNIQUE(request_id)` 保证幂等；未 ACK 消息通过 `XAUTOCLAIM` 接管，连续失败 5 次转入死信流 `stream:billing:dlq` 并递增 Prometheus 指标。
+5. **Exactly-Once 结算与防重复退差**：`stream:billing` 必须使用 Redis Stream Consumer Group（`XREADGROUP`）并严格按序执行两道幂等闸门：① 先提交 MySQL 事务（`ledger_entries` 凭 `UNIQUE(request_id)` 判重 + 更新租户余额）；② 仅首次落库成功时，执行 Redis 结算 Lua（先校验 `EXISTS reserve:{t:<tenantId>}:{reqId}` 存在才退/扣差额并清理预扣单，防崩溃重放重复退钱）；③ 最后 `XACK`。未 ACK 消息通过 `XAUTOCLAIM` 接管，连续失败 5 次转入死信流 `stream:billing:dlq` 并递增 Prometheus 指标；巡检任务通过 `reserve:active_tenants` 精准扫描而非全库 `SCAN`。
 
 ### 3.2 流式代理（SSE）与容错语义
 1. **响应协议不可逆**：一旦向客户端写出 HTTP `200` 及首个 SSE chunk，**严禁重试或切换备用上游**；若上游中途断流，必须写入标准 SSE error 事件（携带 `request_id`）后结束响应，并全额 `RELEASED` 退回预扣。
