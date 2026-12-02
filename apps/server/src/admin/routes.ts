@@ -6,6 +6,7 @@ import { ensureRedisConnected, redis } from '../infra/redis.js'
 import { invalidateApiKeyCache } from '../gateway/cache.js'
 import { tenantTag } from '../lua/quota-limiter.js'
 import {
+  hashPassword,
   issueTokenPair,
   requireAdminAuth,
   revokeRefreshToken,
@@ -54,8 +55,60 @@ function decodeCursor(raw: string): LogCursor | null {
 
 export function registerAdminRoutes(app: FastifyInstance): void {
   // -----------------------------------------------------------------------
-  // 1. 认证接口（公开）
+  // 1. 认证接口（公开：注册、登录、刷新轮换、登出）
   // -----------------------------------------------------------------------
+  app.post<{ Body: { email?: string; password?: string; tenantName?: string } }>(
+    '/admin/auth/register',
+    async (request, reply) => {
+      const email = (request.body?.email ?? '').trim().toLowerCase()
+      const password = request.body?.password ?? ''
+      const tenantName = (request.body?.tenantName ?? '').trim() || `${email.split('@')[0] || 'User'}'s Workspace`
+
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return reply.code(400).send({ error: { message: '请输入有效的邮箱地址', code: 'invalid_email' } })
+      }
+      if (password.length < 6) {
+        return reply.code(400).send({ error: { message: '密码长度至少为 6 位', code: 'weak_password' } })
+      }
+
+      const existing = await prisma.user.findUnique({ where: { email }, select: { id: true } })
+      if (existing) {
+        return reply.code(409).send({ error: { message: '该邮箱已注册，请直接登录', code: 'email_exists' } })
+      }
+
+      const passwordHash = hashPassword(password)
+      const created = await prisma.$transaction(async (tx) => {
+        const tenant = await tx.tenant.create({
+          data: {
+            name: tenantName,
+            balanceMicros: 10_000_000n, // 新租户赠送 ¥10.00 体验额度
+            rpmLimit: 300,
+            tpmLimit: 100_000,
+          },
+        })
+        const user = await tx.user.create({
+          data: {
+            email,
+            passwordHash,
+            tenantId: tenant.id,
+          },
+        })
+        return { tenant, user }
+      })
+
+      const pair = await issueTokenPair({
+        userId: created.user.id,
+        tenantId: created.tenant.id,
+        email: created.user.email,
+      })
+
+      return reply.code(201).send({
+        ...pair,
+        user: { id: created.user.id, email: created.user.email, tenantId: created.tenant.id },
+      })
+    },
+  )
+
   app.post<{ Body: { email?: string; password?: string } }>('/admin/auth/login', async (request, reply) => {
     const email = (request.body?.email ?? '').trim().toLowerCase()
     const password = request.body?.password ?? ''

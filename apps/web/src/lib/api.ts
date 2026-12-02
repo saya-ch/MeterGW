@@ -226,6 +226,11 @@ export interface LedgersPageResponse {
 }
 
 export const adminApi = {
+  register: (email: string, password: string, tenantName?: string) =>
+    apiFetch<{ accessToken: string; refreshToken: string; user: { id: number; email: string; tenantId: number } }>(
+      '/admin/auth/register',
+      { method: 'POST', body: JSON.stringify({ email, password, tenantName }) },
+    ),
   login: (email: string, password: string) =>
     apiFetch<{ accessToken: string; refreshToken: string; user: { id: number; email: string; tenantId: number } }>(
       '/admin/auth/login',

@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { config } from '../config/env.js'
 import { ensureRedisConnected, redis } from '../infra/redis.js'
@@ -35,6 +35,12 @@ declare module 'fastify' {
   interface FastifyRequest {
     adminUser?: AdminUserPayload
   }
+}
+
+export function hashPassword(rawPassword: string): string {
+  const salt = randomBytes(16).toString('hex')
+  const derived = scryptSync(rawPassword, salt, 32).toString('hex')
+  return `${salt}:${derived}`
 }
 
 export function verifyPassword(rawPassword: string, storedHash: string): boolean {
