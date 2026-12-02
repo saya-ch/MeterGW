@@ -17,8 +17,9 @@ import { redis } from './infra/redis.js'
 // =========================================================================
 
 let draining = false
-const billingWorker = config.gatewayMode === 'optimized' ? new BillingWorker() : null
-const reconciler = config.gatewayMode === 'optimized' ? new ReserveReconciler() : null
+const enableWorkers = config.gatewayMode === 'optimized' && process.env.DISABLE_BILLING_WORKER !== '1'
+const billingWorker = enableWorkers ? new BillingWorker() : null
+const reconciler = enableWorkers ? new ReserveReconciler() : null
 
 const app = Fastify({
   logger: process.env.LOG_LEVEL ? { level: process.env.LOG_LEVEL } : true,
