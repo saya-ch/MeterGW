@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import type { Redis } from 'ioredis'
 import { billingDlqTotal } from '../infra/metrics.js'
 import { prisma } from '../infra/prisma.js'
-import { redis } from '../infra/redis.js'
+import { createRedisClient, redis, type RedisClient } from '../infra/redis.js'
 import { settleOrReleaseReserve } from '../lua/quota-limiter.js'
 
 // =========================================================================
@@ -80,7 +79,7 @@ interface StreamEntry {
 
 export class BillingWorker {
   private readonly consumerName: string
-  private readonly blockRedis: Redis
+  private readonly blockRedis: RedisClient
   private running = false
   private loopPromise: Promise<void> | null = null
   private reclaimTimer: NodeJS.Timeout | null = null
@@ -88,8 +87,8 @@ export class BillingWorker {
 
   constructor(consumerName = `worker-${process.pid}-${randomUUID().slice(0, 6)}`) {
     this.consumerName = consumerName
-    // 关键：XREADGROUP BLOCK 必须使用独立连接，避免阻塞数据面主连接
-    this.blockRedis = redis.duplicate({ maxRetriesPerRequest: null })
+    // 关键：XREADGROUP BLOCK 必须使用独立连接，避免阻塞数据面主连接（兼容单机与 Cluster）
+    this.blockRedis = createRedisClient(true)
   }
 
   async start(): Promise<void> {
