@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Redis } from 'ioredis'
+import { billingDlqTotal } from '../infra/metrics.js'
 import { prisma } from '../infra/prisma.js'
 import { redis } from '../infra/redis.js'
 import { settleOrReleaseReserve } from '../lua/quota-limiter.js'
@@ -181,6 +182,7 @@ export class BillingWorker {
         await redis.xadd(BILLING_DLQ_KEY, '*', 'originMsgId', msgId, 'payload', payload)
         await redis.xack(BILLING_STREAM_KEY, BILLING_GROUP, msgId)
         this.dlqCount++
+        billingDlqTotal.inc()
       }
     }
 

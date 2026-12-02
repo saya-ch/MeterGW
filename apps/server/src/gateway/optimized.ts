@@ -1,6 +1,15 @@
 import type { FastifyReply, FastifyRequest } from 'fastify'
+import type { ServerResponse } from 'node:http'
 import { publishBillingEvent } from '../billing/stream.js'
 import { config } from '../config/env.js'
+import {
+  backpressureTimeoutsTotal,
+  circuitBreakerTripsTotal,
+  clientAbortsTotal,
+  latencyHistogram,
+  requestsTotal,
+  ttftHistogram,
+} from '../infra/metrics.js'
 import { calculateCostMicros } from '../infra/prisma.js'
 import { admitAndReserve } from '../lua/quota-limiter.js'
 import {
@@ -11,17 +20,40 @@ import {
   type StreamEndReason,
 } from './baseline.js'
 import { CacheUnavailableError, getApiKeyCached, getModelConfigCached, type CachedModelConfig } from './cache.js'
+import {
+  canRouteToUpstream,
+  getUpstreamPool,
+  isRetryableUpstreamStatus,
+  rankUpstreamsByAffinity,
+  recordUpstreamFailure,
+  recordUpstreamSuccess,
+  shouldCountCircuitFailure,
+} from './upstream-pool.js'
 
 // =========================================================================
-// Phase 2 Step 4：Optimized 高并发数据面处理器
+// Phase 3：生产级高并发数据面（Optimized Gateway）
 //
-// 完整热路径（零 MySQL 同步读写）：
-//   1. Redis 缓存鉴权（mgw_ 前缀校验 / 空值防穿透 / Singleflight / Fail-Closed 503）
-//   2. Redis 缓存模型定价与能力 -> 上下文窗口 & reasoning effort Fail-Fast 校验 (400)
-//   3. 单次 Redis Lua 原子执行：Key+Tenant 两级限流 (429) -> 原子预扣最坏额度 (402)
-//   4. 透明透传上游（Chat Completions & Responses 双协议 + 三级 usage 兜底）
-//   5. 仅 XADD 写入 stream:billing 异步批量结算（上游错误或中途异常发 RELEASED 全额退款）
+// 完整能力闭环：
+//   1. Redis 缓存鉴权 & 模型路由 + 上下文/能力 Fail-Fast (400)
+//   2. 单次 Redis Lua 两级限流 (429) + 原子预扣 (402) + Cluster 同槽安全
+//   3. Rendezvous Hash 会话亲和路由（保上游 KV Cache 命中）+ 单上游独立熔断器 + Fallback
+//   4. undici Keep-Alive 连接池 + 分层超时（connect / TTFT / stream idle）
+//   5. SSE 端到端背压控流（防慢客户端打爆 V8 堆内存 OOM）+ AbortController 断连即时止损
+//   6. 异步 Redis Stream 批量结算 + Prometheus /metrics 指标埋点
 // =========================================================================
+
+// 跟踪在途 SSE 连接，供优雅停机（SIGTERM）精确排空与超时强制中止
+const activeStreamControllers = new Set<AbortController>()
+
+export function getActiveStreamCount(): number {
+  return activeStreamControllers.size
+}
+
+export function abortAllActiveStreams(): void {
+  for (const ac of activeStreamControllers) {
+    ac.abort()
+  }
+}
 
 function extractBearerKey(authHeader: string | undefined): string | null {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null
@@ -38,7 +70,6 @@ function resolveRequestedMaxOutput(body: Record<string, unknown>, modelCfg: Cach
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
     return Math.min(Math.floor(raw), modelCfg.maxOutputTokens)
   }
-  // 未传 max_tokens 时按模型上限兜底（并封顶 4096 防止 393k 超长输出模型把预扣瞬间锁死）
   return Math.min(modelCfg.maxOutputTokens, 4096)
 }
 
@@ -48,6 +79,51 @@ function extractRequestedEffort(body: Record<string, unknown>): string | null {
   const reasoning = body.reasoning as Record<string, unknown> | undefined
   if (typeof reasoning?.effort === 'string') return reasoning.effort
   return null
+}
+
+function extractAffinityKey(request: FastifyRequest, body: Record<string, unknown>, tenantId: number): string {
+  const headerSession = request.headers['x-session-id']
+  if (typeof headerSession === 'string' && headerSession.trim().length > 0) {
+    return `sess:${headerSession.trim()}`
+  }
+  // 缺省按首条消息前缀做亲和键，尽量提高同一 system prompt 的上游 KV Cache 命中率
+  const msgs = body.messages as Array<{ content?: unknown }> | undefined
+  const firstContent = typeof msgs?.[0]?.content === 'string' ? msgs[0].content.slice(0, 128) : ''
+  return firstContent ? `prefix:${tenantId}:${firstContent}` : `req:${request.id}`
+}
+
+/**
+ * 端到端背压等待：当 res.write() 返回 false（内核发送缓冲区满）时，
+ * 暂停向上游拉取新数据并等待 drain；若超过 timeoutMs 仍未排空则判定慢客户端超时。
+ */
+function waitForDrainOrTimeout(res: ServerResponse, timeoutMs: number): Promise<'drained' | 'closed' | 'timeout'> {
+  return new Promise((resolve) => {
+    if (res.destroyed || res.writableEnded) {
+      resolve('closed')
+      return
+    }
+    const timer = setTimeout(() => {
+      cleanup()
+      resolve('timeout')
+    }, timeoutMs)
+
+    const onDrain = () => {
+      cleanup()
+      resolve('drained')
+    }
+    const onClose = () => {
+      cleanup()
+      resolve('closed')
+    }
+    const cleanup = () => {
+      clearTimeout(timer)
+      res.off('drain', onDrain)
+      res.off('close', onClose)
+    }
+
+    res.once('drain', onDrain)
+    res.once('close', onClose)
+  })
 }
 
 export async function handleOptimizedProxy(
@@ -65,7 +141,7 @@ export async function handleOptimizedProxy(
     })
   }
 
-  // 1. Redis 缓存鉴权（Redis 不可用严格 Fail-Closed 返回 503）
+  // 1. Redis 缓存鉴权（Fail-Closed 503）
   let apiKey
   try {
     apiKey = await getApiKeyCached(rawKey)
@@ -111,7 +187,7 @@ export async function handleOptimizedProxy(
     })
   }
 
-  // 3. 硬边界与能力 Fail-Fast 校验（早于限流与预扣，不浪费配额与上游连接）
+  // 3. 硬边界与能力 Fail-Fast 校验（早于限流与预扣）
   const estPromptTokens = estimatePromptTokens(body)
   const maxOutputTokens = resolveRequestedMaxOutput(body, modelCfg)
   if (estPromptTokens + maxOutputTokens > modelCfg.contextWindowTokens) {
@@ -138,14 +214,13 @@ export async function handleOptimizedProxy(
     }
   }
 
-  const upstreamBase = modelCfg.upstreams[0]
-  if (!upstreamBase) {
+  if (modelCfg.upstreams.length === 0) {
     return reply.code(503).send({
       error: { message: 'No upstream configured for model', type: 'server_error', code: 'no_upstream' },
     })
   }
 
-  // 4. 计算最坏情况预扣金额（锁定本次请求单价快照，中途改价不影响在途结算）
+  // 4. 锁定单价快照 & 预扣最坏情况额度
   const priceSnapshot = {
     inputPriceMicrosPer1k: modelCfg.inputPriceMicrosPer1k,
     cachedInputPriceMicrosPer1k: modelCfg.cachedInputPriceMicrosPer1k,
@@ -187,6 +262,8 @@ export async function handleOptimizedProxy(
   }
 
   if (!admit.ok) {
+    const code = admit.code === 'RATE_LIMITED' ? 429 : 402
+    requestsTotal.inc({ model: modelName, upstream: 'none', status: String(code), mode: 'optimized' })
     if (admit.code === 'RATE_LIMITED') {
       return reply
         .code(429)
@@ -200,17 +277,13 @@ export async function handleOptimizedProxy(
         })
     }
     return reply.code(402).send({
-      error: {
-        message: 'Insufficient tenant balance',
-        type: 'billing_error',
-        code: 'insufficient_balance',
-      },
+      error: { message: 'Insufficient tenant balance', type: 'billing_error', code: 'insufficient_balance' },
     })
   }
 
   const isStream = body.stream === true
   const upstreamPath = endpoint === 'responses' ? '/v1/responses' : '/v1/chat/completions'
-  const forwardBody: Record<string, unknown> =
+  const forwardBodyStr = JSON.stringify(
     endpoint === 'chat_completions' && isStream
       ? {
           ...body,
@@ -219,7 +292,8 @@ export async function handleOptimizedProxy(
             include_usage: true,
           },
         }
-      : body
+      : body,
+  )
 
   const forwardHeaders: Record<string, string> = {
     'content-type': 'application/json',
@@ -232,23 +306,22 @@ export async function handleOptimizedProxy(
     }
   }
 
-  let upstreamRes: Response
-  try {
-    upstreamRes = await fetch(`${upstreamBase}${upstreamPath}`, {
-      method: 'POST',
-      headers: forwardHeaders,
-      body: JSON.stringify(forwardBody),
-    })
-  } catch (err) {
-    // 上游网络异常：异步全额 RELEASED 退回预扣
+  // 6. Rendezvous Hash 会话亲和排序 + 熔断过滤 + 最多 1 次 Fallback 切换（仅未吐首包前允许）
+  const affinityKey = extractAffinityKey(request, body, apiKey.tenantId)
+  const rankedUpstreams = rankUpstreamsByAffinity(modelCfg.upstreams, affinityKey)
+  const eligibleUpstreams = rankedUpstreams.filter((u) => canRouteToUpstream(u))
+
+  const releaseAll = async (httpStatus: number, upstream: string) => {
     const latencyMs = Date.now() - startedAt
-    void publishBillingEvent({
+    requestsTotal.inc({ model: modelName, upstream, status: String(httpStatus), mode: 'optimized' })
+    latencyHistogram.observe({ model: modelName, upstream, status: String(httpStatus) }, latencyMs)
+    await publishBillingEvent({
       requestId,
       tenantId: apiKey.tenantId,
       apiKeyId: apiKey.id,
       model: modelName,
-      upstream: upstreamBase,
-      httpStatus: 502,
+      upstream,
+      httpStatus,
       status: 'RELEASED',
       ttftMs: latencyMs,
       latencyMs,
@@ -259,57 +332,98 @@ export async function handleOptimizedProxy(
       completionTokens: 0,
       reasoningTokens: 0,
     }).catch(() => {})
-    request.log.error({ err, requestId, upstream: upstreamBase }, 'Upstream fetch failed')
-    return reply.code(502).send({
-      error: { message: 'Upstream connection failed', type: 'server_error', code: 'upstream_unreachable' },
+  }
+
+  if (eligibleUpstreams.length === 0) {
+    await releaseAll(503, 'circuit_open')
+    return reply.code(503).send({
+      error: { message: 'All upstream nodes are circuit-open', type: 'server_error', code: 'all_upstreams_open' },
     })
   }
 
-  if (!upstreamRes.ok) {
-    const errText = await upstreamRes.text()
-    const latencyMs = Date.now() - startedAt
-    // 上游返回非 2xx：全额 RELEASED 退回预扣
-    void publishBillingEvent({
-      requestId,
-      tenantId: apiKey.tenantId,
-      apiKeyId: apiKey.id,
-      model: modelName,
-      upstream: upstreamBase,
-      httpStatus: upstreamRes.status,
-      status: 'RELEASED',
-      ttftMs: latencyMs,
-      latencyMs,
-      reservedMicros: reservedMicros.toString(),
-      actualMicros: '0',
-      promptTokens: 0,
-      cachedPromptTokens: 0,
-      completionTokens: 0,
-      reasoningTokens: 0,
-    }).catch(() => {})
+  const abortController = new AbortController()
+  let selectedUpstream = eligibleUpstreams[0]!
+  let upstreamRes: Awaited<ReturnType<ReturnType<typeof getUpstreamPool>['request']>> | null = null
+  let lastErrStatus = 502
+  let lastErrBody = JSON.stringify({ error: { message: 'All upstream attempts failed', type: 'server_error' } })
+  let lastErrContentType = 'application/json'
 
-    return reply
-      .code(upstreamRes.status)
-      .header('content-type', upstreamRes.headers.get('content-type') ?? 'application/json')
-      .send(errText)
+  const maxAttempts = Math.min(eligibleUpstreams.length, 2)
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const candidate = eligibleUpstreams[attempt]!
+    selectedUpstream = candidate
+    const pool = getUpstreamPool(candidate)
+
+    try {
+      const res = await pool.request({
+        path: upstreamPath,
+        method: 'POST',
+        headers: forwardHeaders,
+        body: forwardBodyStr,
+        signal: abortController.signal,
+      })
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        upstreamRes = res
+        break
+      }
+
+      const errText = await res.body.text()
+      lastErrStatus = res.statusCode
+      lastErrBody = errText
+      lastErrContentType =
+        typeof res.headers['content-type'] === 'string' ? res.headers['content-type'] : 'application/json'
+
+      if (shouldCountCircuitFailure(res.statusCode)) {
+        const tripped = recordUpstreamFailure(candidate)
+        if (tripped) {
+          circuitBreakerTripsTotal.inc({ upstream: candidate })
+          request.log.warn({ requestId, upstream: candidate, statusCode: res.statusCode }, 'Circuit breaker tripped OPEN')
+        }
+      }
+
+      // 4xx（非 429）与 504/524 禁止重试切备（防双倍上游计费）
+      if (!isRetryableUpstreamStatus(res.statusCode)) {
+        break
+      }
+    } catch (err) {
+      lastErrStatus = 502
+      const tripped = recordUpstreamFailure(candidate)
+      if (tripped) {
+        circuitBreakerTripsTotal.inc({ upstream: candidate })
+        request.log.warn({ requestId, upstream: candidate }, 'Circuit breaker tripped OPEN on network error')
+      }
+      request.log.warn({ err, requestId, upstream: candidate, attempt }, 'Upstream request failed, checking fallback')
+    }
+  }
+
+  if (!upstreamRes) {
+    await releaseAll(lastErrStatus, selectedUpstream)
+    return reply.code(lastErrStatus).header('content-type', lastErrContentType).send(lastErrBody)
   }
 
   let usage: ParsedUsage = { promptTokens: 0, cachedPromptTokens: 0, completionTokens: 0, reasoningTokens: 0 }
   let ttftMs = 0
 
+  // 7A. 非流式响应
   if (!isStream) {
-    const json = (await upstreamRes.json()) as Record<string, unknown>
+    const json = (await upstreamRes.body.json()) as Record<string, unknown>
+    recordUpstreamSuccess(selectedUpstream)
     ttftMs = Date.now() - startedAt
     usage = mergeUsageNonZero(usage, parseUsageObject(json.usage))
 
     const actualMicros = calculateCostMicros({ ...usage, ...priceSnapshot })
     const latencyMs = Date.now() - startedAt
+    requestsTotal.inc({ model: modelName, upstream: selectedUpstream, status: '200', mode: 'optimized' })
+    ttftHistogram.observe({ model: modelName, upstream: selectedUpstream }, ttftMs)
+    latencyHistogram.observe({ model: modelName, upstream: selectedUpstream, status: '200' }, latencyMs)
 
     await publishBillingEvent({
       requestId,
       tenantId: apiKey.tenantId,
       apiKeyId: apiKey.id,
       model: modelName,
-      upstream: upstreamBase,
+      upstream: selectedUpstream,
       httpStatus: 200,
       status: 'SETTLED',
       ttftMs,
@@ -319,10 +433,10 @@ export async function handleOptimizedProxy(
       ...usage,
     })
 
-    return reply.code(200).send(json)
+    return reply.code(200).header('x-metergw-upstream', selectedUpstream).send(json)
   }
 
-  // 流式 SSE 透明转发 + 三级 usage 兜底 + 异步入队结算
+  // 7B. 流式 SSE 代理：背压控流 + 客户端断连即时止损 + 三级 usage 兜底
   reply.hijack()
   const res = reply.raw
   res.writeHead(200, {
@@ -330,105 +444,137 @@ export async function handleOptimizedProxy(
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
     'x-request-id': requestId,
+    'x-metergw-upstream': selectedUpstream,
   })
 
-  const reader = upstreamRes.body?.getReader()
-  const decoder = new TextDecoder()
-  let sseBuffer = ''
+  activeStreamControllers.add(abortController)
+  let clientAborted = false
+  let backpressureTimedOut = false
   let endReason: StreamEndReason = 'eof'
   let fallbackOutputChars = 0
   let fallbackToolCallCount = 0
 
+  // 严格监听 res.on('close') + !res.writableEnded 捕获客户端中途断连
+  const onClientClose = () => {
+    if (!res.writableEnded && !backpressureTimedOut) {
+      clientAborted = true
+      endReason = 'client_gone'
+      clientAbortsTotal.inc({ model: modelName })
+      abortController.abort()
+      request.log.info({ requestId, tenantId: apiKey.tenantId, upstream: selectedUpstream }, 'Client disconnected mid-stream, aborting upstream')
+    }
+  }
+  res.on('close', onClientClose)
+
+  const decoder = new TextDecoder()
+  let sseBuffer = ''
+
   try {
-    if (reader) {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (ttftMs === 0) ttftMs = Date.now() - startedAt
+    for await (const rawChunk of upstreamRes.body) {
+      if (clientAborted || res.destroyed) break
 
-        res.write(value)
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array)
+      if (ttftMs === 0) {
+        ttftMs = Date.now() - startedAt
+        ttftHistogram.observe({ model: modelName, upstream: selectedUpstream }, ttftMs)
+      }
 
-        sseBuffer += decoder.decode(value, { stream: true })
-        const lines = sseBuffer.split('\n')
-        sseBuffer = lines.pop() ?? ''
+      // 核心背压控流：res.write() 返回 false 说明内核缓冲区满，必须暂停上游拉取等待 drain
+      const canContinue = res.write(buf)
+      if (!canContinue) {
+        const drainOutcome = await waitForDrainOrTimeout(res, config.backpressureTimeoutMs)
+        if (drainOutcome === 'timeout') {
+          backpressureTimedOut = true
+          endReason = 'client_gone'
+          backpressureTimeoutsTotal.inc({ model: modelName })
+          request.log.warn({ requestId, tenantId: apiKey.tenantId }, 'Slow client backpressure timeout, tearing down stream')
+          abortController.abort()
+          res.destroy()
+          break
+        }
+        if (drainOutcome === 'closed') {
+          clientAborted = true
+          endReason = 'client_gone'
+          abortController.abort()
+          break
+        }
+      }
 
-        for (const rawLine of lines) {
-          const line = rawLine.trim()
-          if (!line || line.startsWith(':') || !line.startsWith('data:')) continue
-          const dataStr = line.slice(5).trim()
-          if (dataStr === '[DONE]') {
+      // 增量 SSE 解析（兼容 Chat Completions / Responses API / DeepSeek）
+      sseBuffer += decoder.decode(buf, { stream: true })
+      const lines = sseBuffer.split('\n')
+      sseBuffer = lines.pop() ?? ''
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim()
+        if (!line || line.startsWith(':') || !line.startsWith('data:')) continue
+        const dataStr = line.slice(5).trim()
+        if (dataStr === '[DONE]') {
+          endReason = 'done'
+          continue
+        }
+        try {
+          const parsedChunk = JSON.parse(dataStr) as Record<string, unknown>
+          const responseObj = parsedChunk.response as Record<string, unknown> | undefined
+          const rawUsage = parsedChunk.usage ?? responseObj?.usage
+          usage = mergeUsageNonZero(usage, parseUsageObject(rawUsage))
+          if (parsedChunk.type === 'response.completed') {
             endReason = 'done'
-            continue
           }
-          try {
-            const parsedChunk = JSON.parse(dataStr) as Record<string, unknown>
-            const responseObj = parsedChunk.response as Record<string, unknown> | undefined
-            const rawUsage = parsedChunk.usage ?? responseObj?.usage
-            usage = mergeUsageNonZero(usage, parseUsageObject(rawUsage))
-            if (parsedChunk.type === 'response.completed') {
-              endReason = 'done'
-            }
 
-            if (typeof parsedChunk.delta === 'string') fallbackOutputChars += parsedChunk.delta.length
-            const choices = parsedChunk.choices as Array<Record<string, unknown>> | undefined
-            const delta = choices?.[0]?.delta as Record<string, unknown> | undefined
-            if (delta) {
-              if (typeof delta.content === 'string') fallbackOutputChars += delta.content.length
-              if (typeof delta.reasoning_content === 'string') fallbackOutputChars += delta.reasoning_content.length
-              const toolCalls = delta.tool_calls as Array<Record<string, unknown>> | undefined
-              if (Array.isArray(toolCalls)) {
-                for (const tc of toolCalls) {
-                  if (typeof tc.id === 'string') fallbackToolCallCount++
-                  const fn = tc.function as Record<string, unknown> | undefined
-                  if (typeof fn?.arguments === 'string') fallbackOutputChars += fn.arguments.length
-                }
+          if (typeof parsedChunk.delta === 'string') fallbackOutputChars += parsedChunk.delta.length
+          const choices = parsedChunk.choices as Array<Record<string, unknown>> | undefined
+          const delta = choices?.[0]?.delta as Record<string, unknown> | undefined
+          if (delta) {
+            if (typeof delta.content === 'string') fallbackOutputChars += delta.content.length
+            if (typeof delta.reasoning_content === 'string') fallbackOutputChars += delta.reasoning_content.length
+            const toolCalls = delta.tool_calls as Array<Record<string, unknown>> | undefined
+            if (Array.isArray(toolCalls)) {
+              for (const tc of toolCalls) {
+                if (typeof tc.id === 'string') fallbackToolCallCount++
+                const fn = tc.function as Record<string, unknown> | undefined
+                if (typeof fn?.arguments === 'string') fallbackOutputChars += fn.arguments.length
               }
             }
-          } catch {
-            // ignore partial non-JSON line
           }
+        } catch {
+          // ignore non-JSON partial chunk
         }
       }
     }
   } catch (err) {
-    // F8：已吐部分 chunk 后上游中途断流 -> 发送 SSE error 事件并全额 RELEASED 退款
-    endReason = 'upstream_error'
-    request.log.error({ err, requestId, upstream: upstreamBase }, 'Upstream stream interrupted')
-    if (!res.writableEnded) {
-      res.write(
-        `data: ${JSON.stringify({ error: { type: 'upstream_stream_interrupted', request_id: requestId } })}\n\n`,
-      )
+    // 区分：客户端主动断连 / 背压超时（不计入熔断） vs 真正的上游中途断流（计入熔断 + 全额退款）
+    if (!clientAborted && !backpressureTimedOut) {
+      endReason = 'upstream_error'
+      const tripped = recordUpstreamFailure(selectedUpstream)
+      if (tripped) circuitBreakerTripsTotal.inc({ upstream: selectedUpstream })
+      request.log.error({ err, requestId, upstream: selectedUpstream }, 'Upstream SSE stream interrupted')
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(
+          `data: ${JSON.stringify({ error: { type: 'upstream_stream_interrupted', request_id: requestId } })}\n\n`,
+        )
+      }
     }
-  }
-
-  if (!res.writableEnded) {
-    res.end()
+  } finally {
+    res.off('close', onClientClose)
+    activeStreamControllers.delete(abortController)
+    if (!res.writableEnded && !res.destroyed) {
+      res.end()
+    }
   }
 
   const latencyMs = Date.now() - startedAt
 
+  // F8：上游中途断流 -> 全额 RELEASED 退款，不向用户收半截坏响应的钱
   if (endReason === 'upstream_error') {
-    await publishBillingEvent({
-      requestId,
-      tenantId: apiKey.tenantId,
-      apiKeyId: apiKey.id,
-      model: modelName,
-      upstream: upstreamBase,
-      httpStatus: 502,
-      status: 'RELEASED',
-      ttftMs,
-      latencyMs,
-      reservedMicros: reservedMicros.toString(),
-      actualMicros: '0',
-      promptTokens: 0,
-      cachedPromptTokens: 0,
-      completionTokens: 0,
-      reasoningTokens: 0,
-    })
+    await releaseAll(502, selectedUpstream)
     return
   }
 
-  // 三级兜底：若上游未吐 usage，按估算补齐防止 0 元白嫖
+  // 上游自身正常（含客户端断连与慢客户端背压），标记上游健康
+  recordUpstreamSuccess(selectedUpstream)
+
+  // 三级 usage 兜底：客户端中途断连或上游未吐 usage 时，按已转发字节估算结算
   if (usage.promptTokens === 0 && usage.completionTokens === 0 && (fallbackOutputChars > 0 || fallbackToolCallCount > 0)) {
     usage = {
       promptTokens: estPromptTokens,
@@ -438,16 +584,19 @@ export async function handleOptimizedProxy(
     }
   }
 
+  const httpStatus = clientAborted || backpressureTimedOut ? 499 : 200
   const actualMicros = calculateCostMicros({ ...usage, ...priceSnapshot })
 
-  // 仅发 Redis Stream，零 MySQL 同步等待！
+  requestsTotal.inc({ model: modelName, upstream: selectedUpstream, status: String(httpStatus), mode: 'optimized' })
+  latencyHistogram.observe({ model: modelName, upstream: selectedUpstream, status: String(httpStatus) }, latencyMs)
+
   await publishBillingEvent({
     requestId,
     tenantId: apiKey.tenantId,
     apiKeyId: apiKey.id,
     model: modelName,
-    upstream: upstreamBase,
-    httpStatus: 200,
+    upstream: selectedUpstream,
+    httpStatus,
     status: 'SETTLED',
     ttftMs,
     latencyMs,

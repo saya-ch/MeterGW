@@ -103,9 +103,10 @@ app.get('/v1/models', async () => ({
 }))
 
 app.post<{ Body: ChatCompletionRequest }>('/v1/chat/completions', async (request, reply) => {
-  // 1. 故障注入：模拟上游 429 / 500 / 503
+  // 1. 故障注入：模拟上游 429 / 500 / 503（支持 x-mock-fail-node 定向只让指定节点报错）
   const failStatus = Number(request.headers['x-mock-fail'] ?? 0)
-  if (failStatus >= 400) {
+  const failNode = typeof request.headers['x-mock-fail-node'] === 'string' ? request.headers['x-mock-fail-node'] : ''
+  if (failStatus >= 400 && (!failNode || failNode === NODE_ID)) {
     const retryAfter = request.headers['x-mock-retry-after']
     if (failStatus === 429 && typeof retryAfter === 'string') {
       reply.header('Retry-After', retryAfter)

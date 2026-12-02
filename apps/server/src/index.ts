@@ -4,7 +4,9 @@ import { ReserveReconciler } from './billing/reconciler.js'
 import { BillingWorker } from './billing/stream.js'
 import { config } from './config/env.js'
 import { handleBaselineProxy } from './gateway/baseline.js'
-import { handleOptimizedProxy } from './gateway/optimized.js'
+import { abortAllActiveStreams, getActiveStreamCount, handleOptimizedProxy } from './gateway/optimized.js'
+import { closeAllUpstreamPools } from './gateway/upstream-pool.js'
+import { metricsRegistry } from './infra/metrics.js'
 import { prisma } from './infra/prisma.js'
 import { redis } from './infra/redis.js'
 
@@ -39,8 +41,15 @@ app.get('/health', async (_request, reply) => {
     service: 'metergw-server',
     mode: config.gatewayMode,
     rateLimitAlgo: config.rateLimitAlgo,
+    activeStreams: getActiveStreamCount(),
     timestamp: new Date().toISOString(),
   }
+})
+
+// 1b. Prometheus 可观测性指标
+app.get('/metrics', async (_request, reply) => {
+  reply.header('Content-Type', metricsRegistry.contentType)
+  return metricsRegistry.metrics()
 })
 
 // 2. 模型列表接口（BigInt 单价统一转为 string 序列化）
@@ -97,7 +106,18 @@ async function shutdown(signal: string) {
   forceTimer.unref()
 
   try {
+    // 若超过宽限时间 80% 仍有在途 SSE，主动中止上游触发结算投递
+    const streamAbortTimer = setTimeout(() => {
+      if (getActiveStreamCount() > 0) {
+        app.log.warn({ activeStreams: getActiveStreamCount() }, 'Aborting remaining active SSE streams on shutdown')
+        abortAllActiveStreams()
+      }
+    }, Math.floor(config.shutdownGraceMs * 0.8))
+    streamAbortTimer.unref()
+
     await app.close()
+    clearTimeout(streamAbortTimer)
+    await closeAllUpstreamPools()
     reconciler?.stop()
     if (billingWorker) {
       await billingWorker.stop()

@@ -10,6 +10,7 @@
     "db:seed": "tsx prisma/seed.ts",
     "dev:server": "tsx --env-file=.env src/index.ts",
     "dev:mock-primary": "tsx src/mock-llm/index.ts",
+    "dev:mock-backup": "tsx -e \"process.env.MOCK_LLM_PORT='4802'; process.env.MOCK_NODE_ID='mock-4802'; import('./src/mock-llm/index.ts')\"",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

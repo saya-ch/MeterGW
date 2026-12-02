@@ -12,8 +12,11 @@
     "db:seed": "pnpm --filter @metergw/server db:seed",
     "dev:server": "pnpm --filter @metergw/server dev:server",
     "dev:mock-primary": "pnpm --filter @metergw/server dev:mock-primary",
+    "dev:mock-backup": "pnpm --filter @metergw/server dev:mock-backup",
     "bench:exp1": "tsx scripts/bench/exp1-throughput.ts",
     "bench:exp2": "tsx --env-file=apps/server/.env scripts/bench/exp2-concurrency-billing.ts",
+    "bench:exp3": "tsx scripts/bench/exp3-backpressure-oom.ts",
+    "bench:exp5": "tsx --env-file=apps/server/.env scripts/bench/exp5-circuit-breaker-abort.ts",
     "bench:exp6": "tsx --env-file=apps/server/.env scripts/bench/exp6-ratelimit-evolution.ts",
     "typecheck": "pnpm -r typecheck"
   },
