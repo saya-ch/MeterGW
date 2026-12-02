@@ -1,25 +1,30 @@
 import Fastify from 'fastify'
 import { randomUUID } from 'node:crypto'
+import { ReserveReconciler } from './billing/reconciler.js'
+import { BillingWorker } from './billing/stream.js'
 import { config } from './config/env.js'
 import { handleBaselineProxy } from './gateway/baseline.js'
+import { handleOptimizedProxy } from './gateway/optimized.js'
 import { prisma } from './infra/prisma.js'
 import { redis } from './infra/redis.js'
 
 // =========================================================================
-// MeterGW Server 主入口（阶段 1：Baseline 模式 + 健康检查 + 模型列表 + 优雅停机）
+// MeterGW Server 主入口
+// 支持 GATEWAY_MODE=baseline | optimized 环境变量一键切换，供实验 1 同口径对照
 // =========================================================================
 
 let draining = false
+const billingWorker = config.gatewayMode === 'optimized' ? new BillingWorker() : null
+const reconciler = config.gatewayMode === 'optimized' ? new ReserveReconciler() : null
 
 const app = Fastify({
-  logger: true,
+  logger: process.env.LOG_LEVEL ? { level: process.env.LOG_LEVEL } : true,
   genReqId: (req) => {
     const incoming = req.headers['x-request-id']
     return typeof incoming === 'string' && incoming.length > 0 ? incoming : randomUUID()
   },
 })
 
-// 响应头自动回写全链路 X-Request-Id
 app.addHook('onSend', async (request, reply) => {
   reply.header('x-request-id', request.id)
 })
@@ -33,11 +38,12 @@ app.get('/health', async (_request, reply) => {
     status: 'ok',
     service: 'metergw-server',
     mode: config.gatewayMode,
+    rateLimitAlgo: config.rateLimitAlgo,
     timestamp: new Date().toISOString(),
   }
 })
 
-// 2. 模型列表接口（BigInt 单价统一转为 string 序列化，符合 AGENT.md 红线）
+// 2. 模型列表接口（BigInt 单价统一转为 string 序列化）
 app.get('/v1/models', async () => {
   const models = await prisma.modelConfig.findMany({
     where: { status: 'ACTIVE' },
@@ -62,18 +68,23 @@ app.get('/v1/models', async () => {
 
 // 3. 数据面核心入口：兼容 Chat Completions 与 Responses API 双协议透明透传
 app.post('/v1/chat/completions', async (request, reply) => {
-  return handleBaselineProxy(request, reply, 'chat_completions')
+  return config.gatewayMode === 'optimized'
+    ? handleOptimizedProxy(request, reply, 'chat_completions')
+    : handleBaselineProxy(request, reply, 'chat_completions')
 })
 
 app.post('/v1/responses', async (request, reply) => {
-  return handleBaselineProxy(request, reply, 'responses')
+  return config.gatewayMode === 'optimized'
+    ? handleOptimizedProxy(request, reply, 'responses')
+    : handleBaselineProxy(request, reply, 'responses')
 })
 
 // =========================================================================
 // 优雅停机（SIGTERM / SIGINT）
 // 1. /health 立即返 503 摘流
 // 2. app.close() 拒绝新连接并等待在途请求完成
-// 3. 安全关闭 MySQL / Redis 连接池
+// 3. 停止巡检 & 等待 BillingWorker 完成当前批次 MySQL 事务并 XACK
+// 4. 安全关闭 MySQL / Redis 连接池
 // =========================================================================
 async function shutdown(signal: string) {
   if (draining) return
@@ -87,6 +98,10 @@ async function shutdown(signal: string) {
 
   try {
     await app.close()
+    reconciler?.stop()
+    if (billingWorker) {
+      await billingWorker.stop()
+    }
     await prisma.$disconnect()
     if (redis.status === 'ready' || redis.status === 'connecting') {
       await redis.quit()
@@ -101,5 +116,13 @@ async function shutdown(signal: string) {
 process.on('SIGINT', () => void shutdown('SIGINT'))
 process.on('SIGTERM', () => void shutdown('SIGTERM'))
 
+if (billingWorker && reconciler) {
+  await billingWorker.start()
+  reconciler.start(30_000)
+}
+
 await app.listen({ port: config.port, host: '0.0.0.0' })
-app.log.info({ port: config.port, mode: config.gatewayMode }, 'MeterGW server started')
+app.log.info(
+  { port: config.port, mode: config.gatewayMode, rateLimitAlgo: config.rateLimitAlgo },
+  'MeterGW server started',
+)
