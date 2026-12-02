@@ -23,7 +23,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 const PORT = Number(process.env.MOCK_LLM_PORT ?? process.env.PORT ?? 4801)
 const NODE_ID = process.env.MOCK_NODE_ID ?? `mock-${PORT}`
 
-const app = Fastify({ logger: true })
+const app = Fastify({ logger: process.env.LOG_LEVEL ? { level: process.env.LOG_LEVEL } : true })
 
 // 进程内模拟上游 Prefix KV Cache（最多保留 500 条前缀哈希）
 const prefixCache = new Set<string>()

@@ -141,10 +141,19 @@ export async function handleOptimizedProxy(
     })
   }
 
-  // 1. Redis 缓存鉴权（Fail-Closed 503）
+  const body = (request.body ?? {}) as Record<string, unknown>
+  const modelName = typeof body.model === 'string' ? body.model : ''
+  if (!modelName) {
+    return reply.code(400).send({
+      error: { message: 'Missing required field: model', type: 'invalid_request_error', code: 'missing_model' },
+    })
+  }
+
+  // 1 & 2. 并行 Redis 缓存鉴权 + 模型配置查询（省去 1 次串行 RTT，Fail-Closed 503）
   let apiKey
+  let modelCfg: CachedModelConfig | null
   try {
-    apiKey = await getApiKeyCached(rawKey)
+    ;[apiKey, modelCfg] = await Promise.all([getApiKeyCached(rawKey), getModelConfigCached(modelName)])
   } catch (err) {
     if (err instanceof CacheUnavailableError) {
       return reply.code(503).send({
@@ -158,27 +167,6 @@ export async function handleOptimizedProxy(
     return reply.code(401).send({
       error: { message: 'API key revoked or not found', type: 'authentication_error', code: 'invalid_api_key' },
     })
-  }
-
-  const body = (request.body ?? {}) as Record<string, unknown>
-  const modelName = typeof body.model === 'string' ? body.model : ''
-  if (!modelName) {
-    return reply.code(400).send({
-      error: { message: 'Missing required field: model', type: 'invalid_request_error', code: 'missing_model' },
-    })
-  }
-
-  // 2. Redis 缓存获取模型定价、能力与上游列表
-  let modelCfg: CachedModelConfig | null
-  try {
-    modelCfg = await getModelConfigCached(modelName)
-  } catch (err) {
-    if (err instanceof CacheUnavailableError) {
-      return reply.code(503).send({
-        error: { message: 'Gateway cache unavailable (fail-closed)', type: 'server_error', code: 'cache_unavailable' },
-      })
-    }
-    throw err
   }
 
   if (!modelCfg || modelCfg.status !== 'ACTIVE') {

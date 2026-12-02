@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { config, type RateLimitAlgo } from '../config/env.js'
 import { prisma } from '../infra/prisma.js'
 import { redis } from '../infra/redis.js'
@@ -112,6 +112,29 @@ export async function hydrateTenantQuota(tenantId: number): Promise<bigint> {
   }
 }
 
+const luaShaCache = new Map<string, string>()
+
+/**
+ * 优先走 EVALSHA（只传 40B SHA1，避免每次请求传输数 KB Lua 源码），
+ * 若 Redis 重启/SCRIPT FLUSH 报 NOSCRIPT，则自动回退 EVAL 重新加载。
+ */
+async function evalScriptCached(script: string, numKeys: number, ...args: string[]): Promise<unknown> {
+  let sha = luaShaCache.get(script)
+  if (!sha) {
+    sha = createHash('sha1').update(script).digest('hex')
+    luaShaCache.set(script, sha)
+  }
+  try {
+    return await redis.evalsha(sha, numKeys, ...args)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (msg.includes('NOSCRIPT')) {
+      return await redis.eval(script, numKeys, ...args)
+    }
+    throw err
+  }
+}
+
 async function runAdmitLua(params: AdmitParams): Promise<[string, string, string]> {
   const algo = params.algo ?? config.rateLimitAlgo
   const nowMs = Date.now()
@@ -128,7 +151,7 @@ async function runAdmitLua(params: AdmitParams): Promise<[string, string, string
       `rl:z:rpm:tenant:${tag}`,
       `rl:z:tpm:tenant:${tag}`,
     ]
-    return (await redis.eval(
+    return (await evalScriptCached(
       ADMIT_ZSET_LUA,
       keys.length,
       ...keys,
@@ -166,7 +189,7 @@ async function runAdmitLua(params: AdmitParams): Promise<[string, string, string
     `rl:tpm:tenant:${tag}:${currWin}`,
   ]
 
-  return (await redis.eval(
+  return (await evalScriptCached(
     ADMIT_WEIGHTED_LUA,
     keys.length,
     ...keys,
