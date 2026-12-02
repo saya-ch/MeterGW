@@ -1,15 +1,68 @@
-# MeterGW
+# MeterGW — Multi-tenant LLM API Gateway & Quota Metering Platform
 
-Multi-tenant LLM API Gateway & Quota Metering Platform.
-
-## 核心文档
+面向多租户的高并发 LLM API 网关与配额计费全栈系统，覆盖 OpenAI `/v1/chat/completions` 与 `/v1/responses` 双协议透明透传（兼容 DeepSeek 思考流 `reasoning_content`、工具调用增量流 `delta.tool_calls` 与 Prompt Cache 折价计费）。
 
 - 架构与失败路径设计：[DESIGN.md](DESIGN.md)
-- AI 协作规范与分阶段施工路线：[AGENT.md](AGENT.md)
+- 分阶段工程规范：[AGENT.md](AGENT.md)
 
-## 基础设施
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+  C["Client / React Console"] -->|"/v1/* (API Key)"| GW["Fastify Data Plane (3800)"]
+  C -->|"/admin/* (JWT + RT)"| CP["Control Plane API (3800)"]
+  GW -->|"1. Cache + Lua 原子限流预扣"| R["Redis 7 (Hash Tag {t:id})"]
+  GW -->|"2. undici Pool + Rendezvous Hash + 熔断"| U1["Upstream Primary (4801)"]
+  GW -->|"Fallback"| U2["Upstream Backup (4802)"]
+  GW -->|"3. XADD stream:billing"| R
+  R -->|"XREADGROUP COUNT 100"| W["BillingWorker + ReserveReconciler"]
+  W -->|"按租户聚合单事务 + 唯一索引幂等"| M["MySQL 8.4"]
+  CP --> M
+  CP --> R
+```
+
+### 核心工程特性
+
+- **数据面高并发与高可用**：Redis 缓存（`mgw_` 前缀过滤 + `"NULL"` 30s 防穿透 + 进程内 Singleflight 防击穿 + TTL 抖动 + 吊销主动失效）、`undici` Keep-Alive 连接池与三层超时、Rendezvous Hash 会话亲和（最大化 KV Cache 命中）、单上游三态熔断器与首包前无感切备、SSE 背压控流（`res.write` + `drain` 超时掐断）与客户端断连 `AbortController` 毫秒级止损。
+- **并发计费与强一致性**：纯整数微元（`BIGINT`，1 元 = 1,000,000 微元）+ Redis Cluster 兼容 `{t:<tenantId>}` Lua 原子限流与最坏额度预扣；Redis Stream 异步批量聚合落库，双闸门幂等（Lua 预扣态 + MySQL `ledger_entries.request_id` 唯一索引）+ 超时预扣补偿巡检 `ReserveReconciler`。
+- **控制面与前端控制台**：JWT HS256 双 Token + Redis `GETDEL` 一次性 Refresh Token 轮换与重放家族吊销；前端 `React + TypeScript + Vite + Tailwind CSS + TanStack Query`，实现并发 401 **Promise Singleflight 刷新锁**、50 万行游标分页日志看板与 `fetch + ReadableStream + AbortController` SSE Playground。
+
+---
+
+## 6 组可复现量化压测结果
+
+所有压测脚本均位于 `scripts/bench/`，均在本机 Docker MySQL 8.4 + Redis 7 环境下实测产出：
+
+| 实验 | 对比 / 压测场景 | 核心实测结果 | 复现命令 |
+| --- | --- | --- | --- |
+| **Exp 1** | 50 并发 × 10s 流式代理吞吐（Baseline vs Phase 2 vs Phase 3） | **`91.4 → 865.8 → 1,628.6 QPS`（17.8x）**，P99 **`1088 ms → 64 ms`（-94.1%）**，`16,286 / 0` 零错误 | `pnpm bench:exp1` |
+| **Exp 2** | 200 并发瞬间抢占 10 次请求预算（8,120 微元）防透支 | 精确 **`200=10 / 402=190 / Other=0`**，账本 `10` 条，DB 与 Redis 余额完全一致（`7,258` 微元），**`0` 透支、`0` 重复扣费** | `pnpm bench:exp2` |
+| **Exp 3** | 50 慢客户端拉取 ~156 MB SSE 流且暂停消费 4.5s（背压防 OOM） | 50/50 超时安全掐断，V8 `heapUsed` 峰值仅 **`40.1 MB`（+10.6 MB）**，RSS 峰值 **`151.5 MB`（+23.4 MB）**，`/health` 零阻塞 | `pnpm bench:exp3` |
+| **Exp 4** | 50 万行 `request_logs` 深分页（`OFFSET 400,000` vs 游标） | **`369.63 ms → 1.05 ms`（快 351.6x，-99.72%）**；`EXPLAIN` 从 `ref (key_len=4)` 降至 `range (key_len=19, ICP)` | `pnpm bench:exp4` |
+| **Exp 5** | 会话亲和 + 主节点故障切备熔断 + 客户端中途断连 + `/metrics` | 同会话 **100% 命中主节点**（KV Cache 命中 7/8）；5 次 `500` **5/5 无感切备**并跳开熔断 `OPEN`；断连记 **`499`** 且 **0 误熔断** | `pnpm bench:exp5` |
+| **Exp 6** | 限流算法演进（ZSet 滑动日志 vs O(1) 加权滑动窗口，1,500 次/窗） | 单 Key Redis 内存 **`571.1 KB → 0.28 KB`（-99.95%）**，Lua P99 耗时 **`2.44 ms → 1.32 ms`（1.8x）** | `pnpm bench:exp6` |
+
+---
+
+## 本地快速启动
 
 ```powershell
-# 启动 MySQL 8.4 + Redis 7
+# 1. 启动 MySQL 8.4 + Redis 7
 pnpm infra:up
+
+# 2. 初始化数据库结构与演示数据（demo@metergw.dev / metergw123，Key: mgw_dev_000000000000000000000001）
+pnpm db:migrate
+pnpm db:seed
+
+# 3. 分别启动双 Mock 上游节点（4801 / 4802）
+pnpm dev:mock-primary
+pnpm dev:mock-backup
+
+# 4. 启动优化模式网关与控制面 API（3800）
+$env:GATEWAY_MODE='optimized'; pnpm dev:server
+
+# 5. 启动 React 控制台（http://localhost:5173）
+pnpm dev:web
 ```
