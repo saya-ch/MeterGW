@@ -32,6 +32,9 @@ export interface AppConfig {
   streamIdleTimeoutMs: number // 流式输出中途，连续多久没收到新数据就判定卡死并中断
   backpressureTimeoutMs: number // 客户端收得太慢（背压）导致写缓冲堵住时，最多容忍多久再断开
   shutdownGraceMs: number // 收到停机信号后，留给在途请求处理完的宽限时间
+  jwtSecret: string // Control Plane JWT HS256 签名密钥
+  jwtAccessTtlSec: number // Access Token 有效期（秒，默认 15 分钟）
+  jwtRefreshTtlSec: number // Refresh Token 有效期（秒，默认 7 天）
 }
 
 // readInt 是一个小工具：从环境变量读一个整数，读不到或格式不对就用默认值。
@@ -74,4 +77,7 @@ export const config: AppConfig = {
   streamIdleTimeoutMs: readInt('STREAM_IDLE_TIMEOUT_MS', 60_000), // 流式空闲 60 秒
   backpressureTimeoutMs: readInt('BACKPRESSURE_TIMEOUT_MS', 10_000), // 慢客户端背压 10 秒
   shutdownGraceMs: readInt('SHUTDOWN_GRACE_MS', 15_000), // 停机宽限 15 秒
+  jwtSecret: process.env.JWT_SECRET ?? 'metergw-dev-jwt-secret-change-in-prod',
+  jwtAccessTtlSec: readInt('JWT_ACCESS_TTL_SEC', 900),
+  jwtRefreshTtlSec: readInt('JWT_REFRESH_TTL_SEC', 604_800),
 }

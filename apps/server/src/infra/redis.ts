@@ -13,3 +13,9 @@ export const redis = new Redis(config.redisUrl, {
   enableReadyCheck: true,
   lazyConnect: true,
 })
+
+export async function ensureRedisConnected(): Promise<void> {
+  if (redis.status === 'wait') {
+    await redis.connect()
+  }
+}

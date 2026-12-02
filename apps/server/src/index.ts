@@ -1,5 +1,6 @@
 import Fastify from 'fastify'
 import { randomUUID } from 'node:crypto'
+import { registerAdminRoutes } from './admin/routes.js'
 import { ReserveReconciler } from './billing/reconciler.js'
 import { BillingWorker } from './billing/stream.js'
 import { config } from './config/env.js'
@@ -25,6 +26,20 @@ const app = Fastify({
     const incoming = req.headers['x-request-id']
     return typeof incoming === 'string' && incoming.length > 0 ? incoming : randomUUID()
   },
+})
+
+app.addHook('onRequest', async (request, reply) => {
+  const origin = request.headers.origin
+  if (origin) {
+    reply.header('Access-Control-Allow-Origin', origin)
+    reply.header('Access-Control-Allow-Credentials', 'true')
+    reply.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Request-Id, X-Session-Id')
+    reply.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+    reply.header('Access-Control-Expose-Headers', 'X-Request-Id, X-MeterGW-Upstream')
+  }
+  if (request.method === 'OPTIONS') {
+    return reply.code(204).send()
+  }
 })
 
 app.addHook('onSend', async (request, reply) => {
@@ -87,6 +102,9 @@ app.post('/v1/responses', async (request, reply) => {
     ? handleOptimizedProxy(request, reply, 'responses')
     : handleBaselineProxy(request, reply, 'responses')
 })
+
+// 4. 控制面 Admin API（JWT 双 Token + Redis 轮换 + API Key 管理 + 游标分页日志）
+registerAdminRoutes(app)
 
 // =========================================================================
 // 优雅停机（SIGTERM / SIGINT）
