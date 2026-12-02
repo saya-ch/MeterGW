@@ -20,6 +20,7 @@
     "bench:exp4": "tsx --env-file=apps/server/.env scripts/bench/exp4-deep-pagination.ts",
     "bench:exp5": "tsx --env-file=apps/server/.env scripts/bench/exp5-circuit-breaker-abort.ts",
     "bench:exp6": "tsx --env-file=apps/server/.env scripts/bench/exp6-ratelimit-evolution.ts",
+    "bench:exp7": "tsx scripts/bench/exp7-token-estimation.ts",
     "typecheck": "pnpm -r typecheck"
   },
   "pnpm": {

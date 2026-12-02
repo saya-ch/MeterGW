@@ -20,6 +20,7 @@ import {
   type StreamEndReason,
 } from './baseline.js'
 import { CacheUnavailableError, getApiKeyCached, getModelConfigCached, type CachedModelConfig } from './cache.js'
+import { estimateTokensWeightedCharset } from './token-estimator.js'
 import {
   canRouteToUpstream,
   getUpstreamPool,
@@ -61,8 +62,7 @@ function extractBearerKey(authHeader: string | undefined): string | null {
 }
 
 function estimatePromptTokens(body: Record<string, unknown>): number {
-  const raw = JSON.stringify(body.messages ?? body.input ?? '')
-  return Math.max(4, Math.ceil(raw.length / 4))
+  return estimateTokensWeightedCharset(body, 1.15)
 }
 
 function resolveRequestedMaxOutput(body: Record<string, unknown>, modelCfg: CachedModelConfig): number {
