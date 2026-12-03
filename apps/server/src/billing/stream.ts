@@ -25,6 +25,19 @@ export const BILLING_DLQ_KEY = 'stream:billing:dlq'
 export const BILLING_GROUP = 'cg-billing'
 const MAX_STREAM_LEN = 100_000
 const MAX_DELIVERY_ATTEMPTS = 5
+export const BILLING_STREAM_SHARDS = Math.max(1, Math.floor(Number(process.env.BILLING_STREAM_SHARDS ?? 1)) || 1)
+
+export function billingStreamKeyForShard(shardIdx: number): string {
+  return BILLING_STREAM_SHARDS === 1 ? BILLING_STREAM_KEY : `stream:billing:{s:${shardIdx}}`
+}
+
+export function billingStreamKey(tenantId: number): string {
+  return billingStreamKeyForShard(Math.abs(tenantId) % BILLING_STREAM_SHARDS)
+}
+
+export function allBillingStreamKeys(): string[] {
+  return Array.from({ length: BILLING_STREAM_SHARDS }, (_, i) => billingStreamKeyForShard(i))
+}
 
 export interface BillingEvent {
   requestId: string
@@ -49,7 +62,7 @@ export async function publishBillingEvent(event: BillingEvent): Promise<string> 
     await redis.connect()
   }
   const msgId = await redis.xadd(
-    BILLING_STREAM_KEY,
+    billingStreamKey(event.tenantId),
     'MAXLEN',
     '~',
     String(MAX_STREAM_LEN),
@@ -60,15 +73,18 @@ export async function publishBillingEvent(event: BillingEvent): Promise<string> 
   return msgId ?? ''
 }
 
-export async function ensureBillingConsumerGroup(): Promise<void> {
+export async function ensureBillingConsumerGroup(streamKey?: string): Promise<void> {
   if (redis.status === 'wait') {
     await redis.connect()
   }
-  try {
-    await redis.xgroup('CREATE', BILLING_STREAM_KEY, BILLING_GROUP, '0', 'MKSTREAM')
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    if (!msg.includes('BUSYGROUP')) throw err
+  const keys = streamKey ? [streamKey] : allBillingStreamKeys()
+  for (const key of keys) {
+    try {
+      await redis.xgroup('CREATE', key, BILLING_GROUP, '0', 'MKSTREAM')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!msg.includes('BUSYGROUP')) throw err
+    }
   }
 }
 
@@ -79,26 +95,28 @@ interface StreamEntry {
 
 export class BillingWorker {
   private readonly consumerName: string
-  private readonly blockRedis: RedisClient
+  private readonly streamKeys: string[]
+  private readonly blockClients: RedisClient[]
   private running = false
-  private loopPromise: Promise<void> | null = null
+  private loopPromises: Array<Promise<void>> = []
   private reclaimTimer: NodeJS.Timeout | null = null
   public dlqCount = 0
 
   constructor(consumerName = `worker-${process.pid}-${randomUUID().slice(0, 6)}`) {
     this.consumerName = consumerName
-    // 关键：XREADGROUP BLOCK 必须使用独立连接，避免阻塞数据面主连接（兼容单机与 Cluster）
-    this.blockRedis = createRedisClient(true)
+    this.streamKeys = allBillingStreamKeys()
+    // 关键：每个分片流使用独立阻塞连接，避免阻塞数据面主连接且彻底隔离不同租户的行锁
+    this.blockClients = this.streamKeys.map(() => createRedisClient(true))
   }
 
   async start(): Promise<void> {
     if (this.running) return
     await ensureBillingConsumerGroup()
-    if (this.blockRedis.status === 'wait') {
-      await this.blockRedis.connect()
-    }
+    await Promise.all(
+      this.blockClients.map((client) => (client.status === 'wait' ? client.connect() : Promise.resolve())),
+    )
     this.running = true
-    this.loopPromise = this.consumeLoop()
+    this.loopPromises = this.streamKeys.map((streamKey, idx) => this.consumeLoop(streamKey, this.blockClients[idx]!))
     this.reclaimTimer = setInterval(() => {
       void this.reclaimPending().catch(() => {})
     }, 15_000)
@@ -114,19 +132,21 @@ export class BillingWorker {
       clearInterval(this.reclaimTimer)
       this.reclaimTimer = null
     }
-    if (this.loopPromise) {
-      await this.loopPromise.catch(() => {})
-      this.loopPromise = null
+    if (this.loopPromises.length > 0) {
+      await Promise.allSettled(this.loopPromises)
+      this.loopPromises = []
     }
-    if (this.blockRedis.status === 'ready' || this.blockRedis.status === 'connecting') {
-      await this.blockRedis.quit().catch(() => {})
-    }
+    await Promise.allSettled(
+      this.blockClients.map((client) =>
+        client.status === 'ready' || client.status === 'connecting' ? client.quit().catch(() => {}) : Promise.resolve(),
+      ),
+    )
   }
 
-  private async consumeLoop(): Promise<void> {
+  private async consumeLoop(streamKey: string, blockRedis: RedisClient): Promise<void> {
     while (this.running) {
       try {
-        const res = (await this.blockRedis.xreadgroup(
+        const res = (await blockRedis.xreadgroup(
           'GROUP',
           BILLING_GROUP,
           this.consumerName,
@@ -135,7 +155,7 @@ export class BillingWorker {
           'BLOCK',
           '1000',
           'STREAMS',
-          BILLING_STREAM_KEY,
+          streamKey,
           '>',
         )) as Array<[string, Array<[string, string[]]>]> | null
 
@@ -144,13 +164,13 @@ export class BillingWorker {
         const rawEntries = res[0]?.[1] ?? []
         if (rawEntries.length === 0) continue
 
-        await this.processRawEntries(rawEntries)
+        await this.processRawEntries(rawEntries, streamKey)
       } catch (err) {
         if (!this.running) break
         const msg = err instanceof Error ? err.message : String(err)
         // 生产自愈：若 Redis 重启/清空导致消费组丢失 (NOGROUP)，自动重建后继续消费
         if (msg.includes('NOGROUP')) {
-          await ensureBillingConsumerGroup().catch(() => {})
+          await ensureBillingConsumerGroup(streamKey).catch(() => {})
           continue
         }
         console.error('[BillingWorker] consumeLoop error:', err)
@@ -164,48 +184,52 @@ export class BillingWorker {
    */
   async reclaimPending(minIdleMs = 30_000): Promise<number> {
     if (redis.status === 'wait') await redis.connect()
+    let totalClaimed = 0
 
-    // 先检查 PEL 中超过最大重试次数的毒丸消息，送入死信流
-    const pendingList = (await redis.xpending(
-      BILLING_STREAM_KEY,
-      BILLING_GROUP,
-      '-',
-      '+',
-      '50',
-    )) as Array<[string, string, number, number]>
+    for (const streamKey of this.streamKeys) {
+      // 先检查 PEL 中超过最大重试次数的毒丸消息，送入死信流
+      const pendingList = (await redis.xpending(
+        streamKey,
+        BILLING_GROUP,
+        '-',
+        '+',
+        '50',
+      )) as Array<[string, string, number, number]>
 
-    for (const [msgId, , , deliveries] of pendingList) {
-      if (deliveries >= MAX_DELIVERY_ATTEMPTS) {
-        const rows = (await redis.xrange(BILLING_STREAM_KEY, msgId, msgId)) as Array<[string, string[]]>
-        const payload = rows[0]?.[1]?.[1] ?? '{}'
-        await redis.xadd(BILLING_DLQ_KEY, '*', 'originMsgId', msgId, 'payload', payload)
-        await redis.xack(BILLING_STREAM_KEY, BILLING_GROUP, msgId)
-        this.dlqCount++
-        billingDlqTotal.inc()
+      for (const [msgId, , , deliveries] of pendingList) {
+        if (deliveries >= MAX_DELIVERY_ATTEMPTS) {
+          const rows = (await redis.xrange(streamKey, msgId, msgId)) as Array<[string, string[]]>
+          const payload = rows[0]?.[1]?.[1] ?? '{}'
+          await redis.xadd(BILLING_DLQ_KEY, '*', 'originMsgId', msgId, 'payload', payload)
+          await redis.xack(streamKey, BILLING_GROUP, msgId)
+          this.dlqCount++
+          billingDlqTotal.inc()
+        }
+      }
+
+      const claimed = (await redis.xautoclaim(
+        streamKey,
+        BILLING_GROUP,
+        this.consumerName,
+        String(minIdleMs),
+        '0-0',
+        'COUNT',
+        '50',
+      )) as [string, Array<[string, string[]]>]
+
+      const entries = claimed[1] ?? []
+      if (entries.length > 0) {
+        await this.processRawEntries(entries, streamKey)
+        totalClaimed += entries.length
       }
     }
-
-    const claimed = (await redis.xautoclaim(
-      BILLING_STREAM_KEY,
-      BILLING_GROUP,
-      this.consumerName,
-      String(minIdleMs),
-      '0-0',
-      'COUNT',
-      '50',
-    )) as [string, Array<[string, string[]]>]
-
-    const entries = claimed[1] ?? []
-    if (entries.length > 0) {
-      await this.processRawEntries(entries)
-    }
-    return entries.length
+    return totalClaimed
   }
 
   /**
    * 批量事务结算核心（可直接供单元测试/实验调用）
    */
-  async processRawEntries(rawEntries: Array<[string, string[]]>): Promise<number> {
+  async processRawEntries(rawEntries: Array<[string, string[]]>, streamKey = BILLING_STREAM_KEY): Promise<number> {
     const valid: StreamEntry[] = []
     const badMsgIds: string[] = []
 
@@ -224,7 +248,7 @@ export class BillingWorker {
     }
 
     if (badMsgIds.length > 0) {
-      await redis.xack(BILLING_STREAM_KEY, BILLING_GROUP, ...badMsgIds)
+      await redis.xack(streamKey, BILLING_GROUP, ...badMsgIds)
     }
     if (valid.length === 0) return 0
 
@@ -309,17 +333,19 @@ export class BillingWorker {
       return fresh
     })
 
-    // 第二道幂等闸门：MySQL 事务提交成功后，通过 Redis Lua 校验 EXISTS reserve 再退/扣差额并删单
-    for (const e of newlySettled) {
-      await settleOrReleaseReserve({
-        tenantId: e.tenantId,
-        requestId: e.requestId,
-        actualMicros: e.status === 'RELEASED' ? 0n : BigInt(e.actualMicros),
-      })
-    }
+    // 第二道幂等闸门：MySQL 事务提交成功后，并发执行 Redis Lua 结算（消除批内 100 次串行 RTT）
+    await Promise.all(
+      newlySettled.map((e) =>
+        settleOrReleaseReserve({
+          tenantId: e.tenantId,
+          requestId: e.requestId,
+          actualMicros: e.status === 'RELEASED' ? 0n : BigInt(e.actualMicros),
+        }),
+      ),
+    )
 
     // 事务与 Redis 结算均完成后，批量 XACK 确认消费
-    await redis.xack(BILLING_STREAM_KEY, BILLING_GROUP, ...valid.map((v) => v.msgId))
+    await redis.xack(streamKey, BILLING_GROUP, ...valid.map((v) => v.msgId))
     return newlySettled.length
   }
 }
