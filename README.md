@@ -45,6 +45,12 @@ flowchart LR
 | **Exp 6** | 限流算法演进与精度权衡（ZSet 滑动日志 vs O(1) 加权窗口） | 单 Key 内存 **`557.0 KB → 288 B`（-99.95%）**，Lua P99 **`3.41 → 1.58 ms`（2.2x）**；常规泊松流量偏差仅 **`-2.4%`**（峰值 `102/100`），边界突发峰值 **`1.5x`**（优于固定窗口 `2.0x`） | `pnpm bench:exp6` |
 | **Exp 7** | 预扣 Token 估算权衡（真实 `auto/deepseek-v4.1-flash` 18 组多语料） | 相比 `len/4` 将**低估穿仓率从 `88.9%` 压至 `0%`**；相比保守 `len*1.0` 将**假 402 误拒率从 `54.4%` 降至 `20.6%`**，16K 字符耗时仅 **`0.24 ms`** | `pnpm bench:exp7` |
 
+### 原生全栈三维扩展矩阵（网关副本 × Redis 拓扑 × Worker 分片，原生 MySQL 9.6 + 原生 Redis，全程 0 报错）
+
+- **单实例基线（`1 GW + Single Redis + W=6`）**：**`4,122 QPS`**，`P50 11ms / P99 24ms`，MySQL `2,195 rows/s`。
+- **Redis Cluster 破墙（`8 GW + 3-Master Cluster`）**：吞吐突破单核 Redis 上限（`~6,500 QPS`），扩展至 **`9,729 QPS（P99 86ms）`**（纯数据面峰值实测达 **`14,259 QPS / P99 45ms`**）。
+- **租户分片 Stream + 批内并发结算（`BILLING_STREAM_SHARDS=6`）**：消除单流热点与 InnoDB 行锁争抢，单独立 Worker 的 MySQL 落库速率从 `423 rows/s` 提升至 **`4,719 rows/s（11.2x）`**。
+
 ---
 
 ## 本地快速启动
