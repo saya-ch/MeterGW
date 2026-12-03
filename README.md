@@ -3,6 +3,7 @@
 面向多租户的高并发 LLM API 网关与配额计费全栈系统，覆盖 OpenAI `/v1/chat/completions` 与 `/v1/responses` 双协议透明透传（兼容 DeepSeek 思考流 `reasoning_content`、工具调用增量流 `delta.tool_calls` 与 Prompt Cache 折价计费）。
 
 - 架构与失败路径设计：[DESIGN.md](DESIGN.md)
+- 性能压测、瓶颈定位与架构权衡报告：[BENCHMARKS.md](BENCHMARKS.md)
 - 分阶段工程规范：[AGENT.md](AGENT.md)
 
 ---
