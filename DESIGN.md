@@ -66,7 +66,7 @@ flowchart LR
 1. **接入与追踪**：生成/透传 `X-Request-Id`，贯穿结构化日志、上游请求、异步队列与 MySQL 账本。
 2. **缓存鉴权与能力校验（Fail-Fast）**：对 `Authorization: Bearer <key>` 计算 SHA-256，先查 Redis `auth:key:{hash}`；未命中回源 MySQL 并回填缓存（随机 TTL 防雪崩；非法 Key 缓存短时 `NULL` 防穿透；并发回源加轻量互斥防击穿）。随后查询 `route:model:{modelName}`，在进入限流与预扣前完成**硬边界与能力 Fail-Fast 校验**：若 `estimated_prompt_tokens + max_tokens > context_window_tokens` 或客户端传入了模型 `capabilities` 不支持的参数（如非法 `reasoning_effort` 档位），直接返回 `400`，不消耗限流配额与上游连接。
 3. **原子限流与预扣**：执行 Redis Lua 脚本，在单次原子操作内校验 RPM/TPM 滑动窗口，并按 `max_tokens` 预估额度扣减租户可用余额（防并发透支），记录 `RESERVED` 状态。
-4. **流式代理、亲和路由与容错**：读取 `X-Session-Id`（缺省时对首条 system prompt 前缀哈希），在健康上游集合中采用 **Rendezvous Hash（最高随机权重一致性哈希）** 稳定路由到同一上游节点，最大化上游 **Prefix KV Cache / Prompt Cache** 命中率；通过 `undici` Keep-Alive 连接池（上游支持时启用 HTTP/2 多路复用）请求上游，区分连接超时、TTFT 首字超时与流式空闲超时；首选节点熔断（`OPEN`）时自动顺延漂移到次优健康节点。
+4. **流式代理、亲和路由与容错**：读取 `X-Session-Id`（缺省时对首条 system prompt 前缀哈希），在健康上游集合中采用 **Rendezvous Hash（最高随机权重一致性哈希）** 稳定路由到同一上游节点，最大化上游 **Prefix KV Cache / Prompt Cache** 命中率；通过 `undici` 连接池请求上游（HTTPS 上游启用 `allowH2: true` + `pipelining: 100` + `maxConcurrentStreams: 100` + 请求层 `idempotent: true` 触发真正的 HTTP/2 POST 多路复用，默认 `UPSTREAM_H2_CONNECTIONS=32`；HTTP/1.1 明文上游保持 `pipelining: 1` 与 `UPSTREAM_MAX_CONNECTIONS=4096`），区分连接超时、TTFT 首字超时与流式空闲超时；首选节点熔断（`OPEN`）时自动顺延漂移到次优健康节点。
 5. **背压与断连保护**：向客户端转发 SSE chunk 时检查 `res.write()` 返回值，触发背压时暂停上游流读取等待 `drain`；客户端提前断连时触发 `AbortController.abort()` 立即中止上游生成并按已产出 Token 结算。
 6. **异步结算与补偿**：兼容上游返回的 `prompt_tokens_details.cached_tokens` 折价计费，将 `{ requestId, tenantId, reservedMicros, actualMicros, status }` 写入 Redis 异步队列，Worker 批量消费并在 MySQL 事务中以 `request_id` 唯一索引保障 Exactly-Once 多退少补；后台巡检任务定期回收超时未结算的 `RESERVED` 预扣单。
 7. **无状态水平扩展**：数据面不保留进程内鉴权/余额状态（全外置 Redis + MySQL），单实例扛千级并发 SSE，前置负载均衡水平扩展多实例即可线性突破万级并发。
@@ -116,7 +116,7 @@ flowchart LR
 | `reserve:active_tenants` | Set | 持久 | 登记存在未结算预扣单的 `tenantId`（预扣后独立 `SADD`，不进租户 Lua 防跨槽），供巡检精准遍历而非全库 `SCAN` |
 | `lock:quota:{t:<tenantId>}` / `lock:reconcile` | String (`ownerToken`) | 3s / 25s | 分布式锁（`SET NX PX` + Lua 校验 `ownerToken` 释放防误删），仅作防惊群/防重复巡检，资金正确性由 MySQL 唯一索引与事务兜底 |
 | `jwt:rt:{jti}` | String (`userId`) | 7d | Refresh Token 托管，登出或轮换即 `DEL` 主动吊销 |
-| `stream:billing` | Stream | 消费后修剪 | 异步计费结算与日志批量落库削峰 |
+| `stream:billing` / `stream:billing:{s:<shard>}` | Stream | 消费后修剪 | 异步计费结算与日志批量落库削峰（支持 `BILLING_STREAM_SHARDS` 按 `tenantId % K` 分片，配合 `DISABLE_BILLING_WORKER=1` 解耦网关与 Worker 消除 InnoDB 行锁争抢） |
 
 ---
 
@@ -193,26 +193,6 @@ stateDiagram-v2
 
 ---
 
-## 六、6 组可量化实验（最终直接回填简历的硬核数据）
+## 六、量化评测体系
 
-所有实验脚本均保存在 `scripts/bench/`，确保面试前可随时一键复现：
-
-1. **实验 1：高并发吞吐与异步削峰对比**
-   - 工具：`autocannon`（100 并发，持续 30s）
-   - 对照：Baseline（同步直连 MySQL 鉴权 + 同步写日志） vs Optimized（Redis 缓存 + Keep-Alive + 异步批量落库）
-   - 产出：**QPS 提升倍数、P50/P99 延迟下降幅度**。
-2. **实验 2：高并发防透支与崩溃补偿验证**
-   - 场景：租户余额仅够 10 次调用，瞬间并发发起 200 个请求；同时模拟 Worker 中途强杀。
-   - 产出：**成功数严格 = 10、余额透支 = 0、重复扣费 = 0**，补偿任务准确释放超时预扣单。
-3. **实验 3：慢客户端背压防 OOM 实验**
-   - 场景：50 个限速消费客户端同时拉取大文本 SSE 流。
-   - 产出：对比无背压 vs Stream 背压控制下的 **Node.js `heapUsed` 峰值内存曲线**。
-4. **实验 4：50 万行数据深分页调优**
-   - 场景：向 `request_logs` 灌入 50 万条记录，对比 `OFFSET 400000 LIMIT 20` 与 `(created_at, id)` 游标分页。
-   - 产出：**查询耗时对比（ms）+ `EXPLAIN` 扫描行数与索引命中截图**。
-5. **实验 5：上游故障熔断与客户端断连取消**
-   - 场景：主 Mock LLM 注入 `x-mock-fail: 500`；另起测试在收到第 2 个 SSE chunk 后强制断开连接。
-   - 产出：连续失败阈值后**熔断跳开并自动切备用上游（可用率恢复）**；客户端断连后**上游毫秒级中止生成并按实际已吐 Token 结算**。
-6. **实验 6：限流算法演进对照（ZSet 滑动日志 vs O(1) 加权滑动窗口计数器）**
-   - 场景：模拟大租户高 RPM/TPM 负载（如单 Key 5,000 RPM + 变长 TPM 扣减），通过环境变量切换两套 Lua 脚本对照。
-   - 产出：通过 `MEMORY USAGE` 对比单 Key **Redis 内存占用降幅（O(N) → O(1)）**，以及高负载 TPM 限流的 **Lua 执行耗时 / P99 延迟对比**，并记录边界估算误差 Trade-off。
+完整评测口径、1 vCPU 同算力对照（MeterGW vs New API vs Direct-to-Mock）、5–60s 左偏长流并发与 HTTP/2 多路复用实测、Redis Cluster 三维扩展矩阵及 Exp 2–7 全部实测结果与踩坑复盘，统一维护在 **[BENCHMARKS.md](BENCHMARKS.md)**。
