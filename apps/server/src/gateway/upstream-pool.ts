@@ -37,16 +37,18 @@ const OPEN_COOLDOWN_MS = 30_000
 const pools = new Map<string, Pool>()
 const circuits = new Map<string, CircuitRecord>()
 
-const MAX_POOL_CONNECTIONS = Math.max(50, Number(process.env.UPSTREAM_MAX_CONNECTIONS ?? 4096))
+const MAX_HTTP1_CONNECTIONS = Math.max(50, Number(process.env.UPSTREAM_MAX_CONNECTIONS ?? 4096))
+const MAX_H2_CONNECTIONS = Math.max(1, Number(process.env.UPSTREAM_H2_CONNECTIONS ?? 32))
 
 export function getUpstreamPool(upstreamOrigin: string): Pool {
   let pool = pools.get(upstreamOrigin)
   if (!pool) {
+    const isHttps = upstreamOrigin.startsWith('https://')
     pool = new Pool(upstreamOrigin, {
-      connections: MAX_POOL_CONNECTIONS,
-      pipelining: 1,
-      allowH2: true, // HTTPS 上游（如 DeepSeek / OpenAI）自动经 ALPN 协商 HTTP/2 多路复用，HTTP 回落 1.1
-      maxConcurrentStreams: 100,
+      // HTTPS 走 HTTP/2 ALPN 多路复用（32 条 TLS × 100 并发流 = 3,200 流，避免 undici 在满 connections 前不复用）；
+      // HTTP/1.1 明文上游每条活跃 SSE 独占 1 条 TCP，需大连接池上限
+      connections: isHttps ? MAX_H2_CONNECTIONS : MAX_HTTP1_CONNECTIONS,
+      ...(isHttps ? { allowH2: true, maxConcurrentStreams: 100 } : { pipelining: 1 }),
       keepAliveTimeout: 4_000,
       keepAliveMaxTimeout: 30_000,
       connectTimeout: config.connectTimeoutMs,
