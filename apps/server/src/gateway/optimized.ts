@@ -348,6 +348,8 @@ export async function handleOptimizedProxy(
         method: 'POST',
         headers: forwardHeaders,
         body: forwardBodyStr,
+        // 仅对 HTTPS HTTP/2 连接池允许并发多路复用 POST；HTTP/1.1 明文池保持 false
+        idempotent: candidate.startsWith('https://'),
         signal: abortController.signal,
       })
 

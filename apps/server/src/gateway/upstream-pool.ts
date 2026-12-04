@@ -45,10 +45,11 @@ export function getUpstreamPool(upstreamOrigin: string): Pool {
   if (!pool) {
     const isHttps = upstreamOrigin.startsWith('https://')
     pool = new Pool(upstreamOrigin, {
-      // HTTPS 走 HTTP/2 ALPN 多路复用（32 条 TLS × 100 并发流 = 3,200 流，避免 undici 在满 connections 前不复用）；
-      // HTTP/1.1 明文上游每条活跃 SSE 独占 1 条 TCP，需大连接池上限
+      // HTTPS 走 HTTP/2 ALPN 多路复用（必须显式 pipelining=100 且请求层传 idempotent:true，
+      // 否则 undici client-h2.js:197 会把 POST 串行锁死为单连接 1 流）；
+      // HTTP/1.1 明文上游每条活跃 SSE 独占 1 条 TCP，保持 pipelining=1
       connections: isHttps ? MAX_H2_CONNECTIONS : MAX_HTTP1_CONNECTIONS,
-      ...(isHttps ? { allowH2: true, maxConcurrentStreams: 100 } : { pipelining: 1 }),
+      ...(isHttps ? { allowH2: true, pipelining: 100, maxConcurrentStreams: 100 } : { pipelining: 1 }),
       keepAliveTimeout: 4_000,
       keepAliveMaxTimeout: 30_000,
       connectTimeout: config.connectTimeoutMs,
