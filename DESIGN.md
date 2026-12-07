@@ -66,7 +66,7 @@ flowchart LR
 1. **接入与追踪**：生成/透传 `X-Request-Id`，贯穿结构化日志、上游请求、异步队列与 MySQL 账本。
 2. **缓存鉴权与能力校验（Fail-Fast）**：对 `Authorization: Bearer <key>` 计算 SHA-256，先查 Redis `auth:key:{hash}`；未命中回源 MySQL 并回填缓存（随机 TTL 防雪崩；非法 Key 缓存短时 `NULL` 防穿透；并发回源加轻量互斥防击穿）。随后查询 `route:model:{modelName}`，在进入限流与预扣前完成**硬边界与能力 Fail-Fast 校验**：若 `estimated_prompt_tokens + max_tokens > context_window_tokens` 或客户端传入了模型 `capabilities` 不支持的参数（如非法 `reasoning_effort` 档位），直接返回 `400`，不消耗限流配额与上游连接。
 3. **原子限流与预扣**：执行 Redis Lua 脚本，在单次原子操作内校验 RPM/TPM 滑动窗口，并按 `max_tokens` 预估额度扣减租户可用余额（防并发透支），记录 `RESERVED` 状态。
-4. **流式代理、亲和路由与容错**：读取 `X-Session-Id`（缺省时对首条 system prompt 前缀哈希），在健康上游集合中采用 **Rendezvous Hash（最高随机权重一致性哈希）** 稳定路由到同一上游节点，最大化上游 **Prefix KV Cache / Prompt Cache** 命中率；通过 `undici` 连接池请求上游（HTTPS 上游启用 `allowH2: true` + `pipelining: 100` + `maxConcurrentStreams: 100` + 请求层 `idempotent: true` 触发真正的 HTTP/2 POST 多路复用，默认 `UPSTREAM_H2_CONNECTIONS=32`；HTTP/1.1 明文上游保持 `pipelining: 1` 与 `UPSTREAM_MAX_CONNECTIONS=4096`），区分连接超时、TTFT 首字超时与流式空闲超时；首选节点熔断（`OPEN`）时自动顺延漂移到次优健康节点。
+4. **流式代理、亲和路由与容错**：读取 `X-Session-Id`（缺省时对首条 system prompt 前缀哈希），在候选上游集合中采用 **等权 Rendezvous Hash（HRW，按 `sha256(affinityKey:upstream)` 降序排列，不含异构节点权重）** 稳定路由到同一上游节点，最大化上游 **Prefix KV Cache / Prompt Cache** 命中率；通过 `undici` 连接池请求上游（对 `/v1/chat/completions` 流式请求在请求侧注入 `stream_options.include_usage = true` 确保计费，响应侧原样字节流透传 SSE 并旁路解析 `usage`；HTTPS 上游启用 `allowH2: true` + `pipelining: 100` + `maxConcurrentStreams: 100` + 请求层 `idempotent: true` 触发真正的 HTTP/2 POST 多路复用，默认 `UPSTREAM_H2_CONNECTIONS=32`；HTTP/1.1 明文上游保持 `pipelining: 1` 与 `UPSTREAM_MAX_CONNECTIONS=4096`），区分连接超时、TTFT 首字超时与流式空闲超时；仅在真正准备派发请求前惰性获取熔断槽位，首选节点熔断（`OPEN`）时自动顺延漂移到次优健康节点。
 5. **背压与断连保护**：向客户端转发 SSE chunk 时检查 `res.write()` 返回值，触发背压时暂停上游流读取等待 `drain`；客户端提前断连时触发 `AbortController.abort()` 立即中止上游生成并按已产出 Token 结算。
 6. **异步结算与补偿**：兼容上游返回的 `prompt_tokens_details.cached_tokens` 折价计费，将 `{ requestId, tenantId, reservedMicros, actualMicros, status }` 写入 Redis 异步队列，Worker 批量消费并在 MySQL 事务中以 `request_id` 唯一索引保障 Exactly-Once 多退少补；后台巡检任务定期回收超时未结算的 `RESERVED` 预扣单。
 7. **无状态水平扩展**：数据面不保留进程内鉴权/余额状态（全外置 Redis + MySQL），单实例扛千级并发 SSE，前置负载均衡水平扩展多实例即可线性突破万级并发。
@@ -158,7 +158,7 @@ stateDiagram-v2
 | **F9. 客户端自身 4xx 错误（400/401/403）** | 原样透传错误给客户端，**禁止重试/切 Backup**。 | 全额 `RELEASED` 退回预扣；**不计入**上游熔断失败。 |
 
 **熔断器状态机（单上游独立维护）**：
-- `CLOSED` →（连续 5 次上游失败，或 30s 窗口失败率 ≥ 50% 且样本 ≥ 10）→ `OPEN`（冷却 30s，流量直切 Backup）→ `HALF_OPEN`（放行 1 个探测请求：成功回 `CLOSED`，失败立刻回 `OPEN`）。
+- `CLOSED` →（连续 5 次上游失败，或 30s 窗口失败率 ≥ 50% 且样本 ≥ 10）→ `OPEN`（冷却 30s，流量直切 Backup）→ `HALF_OPEN`（仅在真正向该节点发起请求前惰性占用单飞探测位：成功回 `CLOSED`，上游故障立刻回 `OPEN`，若收到中性客户端 `4xx` 则释放探测位并辅以超时兜底，防止次优节点提前占位或 4xx 造成永久死锁）。
 
 ### 4.4 限流、缓存一致性与安全失败路径
 - **Lua 严格执行顺序**：`1. 校验 RPM/TPM 滑动窗口 → 2. 校验并原子预扣余额 → 3. 写入 reserve:pending`。限流触发直接返回 `429 Too Many Requests` + `Retry-After`，**绝不产生预扣单**。

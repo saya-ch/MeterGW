@@ -10,12 +10,13 @@ import { config } from '../config/env.js'
 //      - 复用 TCP/TLS 连接，省去频繁三次握手与 TIME_WAIT 端口耗尽
 //      - 显式分层超时：connectTimeout / headersTimeout(TTFT) / bodyTimeout(流式空闲)
 //      - keepAliveTimeout 设为 4s（略小于上游默认 5s，防复用到半关闭连接）
-//   2. Rendezvous Hash（最高随机权重一致性哈希）：
+//   2. 等权 Rendezvous Hash（HRW，按 sha256(affinityKey:upstream) 降序排列，不含异构节点权重）：
 //      - 同 X-Session-Id（或首条消息前缀）稳定路由到同一健康上游，保 KV Cache 命中
 //      - 首选节点熔断 OPEN 时自动顺延漂移到次优健康节点
 //   3. 单上游独立熔断器（CLOSED / OPEN / HALF_OPEN）：
 //      - 仅上游建连失败、TTFT 超时、429/5xx、流中途报错计入熔断失败
 //      - 客户端 4xx、客户端断连、慢客户端背压超时绝不计入熔断
+//      - HALF_OPEN 单飞探测位仅在真正发起请求前原子占位，收到中性 4xx 或异常退出必释放，防永久死锁
 //      - 504/524 超时不自动切备重试（防上游已执行造成双倍计费）
 // =========================================================================
 
@@ -26,6 +27,7 @@ interface CircuitRecord {
   consecutiveFailures: number
   openedAtMs: number
   halfOpenInFlight: boolean
+  halfOpenStartedAtMs: number
   windowEvents: Array<{ ts: number; ok: boolean }>
 }
 
@@ -33,6 +35,8 @@ const FAILURE_THRESHOLD = 5
 const WINDOW_MS = 30_000
 const MIN_WINDOW_SAMPLES = 10
 const OPEN_COOLDOWN_MS = 30_000
+// 兜底保护：单飞探测位最长持有时间，防极端异常路径遗漏释放导致 HALF_OPEN 永久卡死
+const HALF_OPEN_PROBE_TIMEOUT_MS = config.connectTimeoutMs + config.ttftTimeoutMs + config.streamIdleTimeoutMs
 
 const pools = new Map<string, Pool>()
 const circuits = new Map<string, CircuitRecord>()
@@ -74,6 +78,7 @@ function getCircuit(upstream: string): CircuitRecord {
       consecutiveFailures: 0,
       openedAtMs: 0,
       halfOpenInFlight: false,
+      halfOpenStartedAtMs: 0,
       windowEvents: [],
     }
     circuits.set(upstream, rec)
@@ -81,29 +86,68 @@ function getCircuit(upstream: string): CircuitRecord {
   return rec
 }
 
-export function getCircuitState(upstream: string): CircuitState {
+export function getCircuitState(upstream: string, now = Date.now()): CircuitState {
   const rec = getCircuit(upstream)
-  if (rec.state === 'OPEN' && Date.now() - rec.openedAtMs >= OPEN_COOLDOWN_MS) {
+  if (rec.state === 'OPEN' && now - rec.openedAtMs >= OPEN_COOLDOWN_MS) {
     rec.state = 'HALF_OPEN'
     rec.halfOpenInFlight = false
+    rec.halfOpenStartedAtMs = 0
+  } else if (
+    rec.state === 'HALF_OPEN' &&
+    rec.halfOpenInFlight &&
+    now - rec.halfOpenStartedAtMs >= HALF_OPEN_PROBE_TIMEOUT_MS
+  ) {
+    rec.halfOpenInFlight = false
+    rec.halfOpenStartedAtMs = 0
   }
   return rec.state
 }
 
 /**
- * 判断该上游当前是否允许接收流量（HALF_OPEN 仅放行 1 个探测请求）
+ * 纯读判断该上游当前是否可路由（无副作用，绝不修改 halfOpenInFlight）
  */
-export function canRouteToUpstream(upstream: string): boolean {
-  const state = getCircuitState(upstream)
+export function canRouteToUpstream(upstream: string, now = Date.now()): boolean {
+  const state = getCircuitState(upstream, now)
   const rec = getCircuit(upstream)
   if (state === 'CLOSED') return true
   if (state === 'OPEN') return false
-  // HALF_OPEN：仅允许单飞探测
+  return !rec.halfOpenInFlight
+}
+
+/**
+ * 在真正派发请求前原子获取路由许可；仅 HALF_OPEN 时占用单飞探测位。
+ * 调用方若最终未触发 recordUpstreamSuccess / recordUpstreamFailure（例如收到中性客户端 4xx），
+ * 必须调用 releaseHalfOpenProbe 归还探测位。
+ */
+export function tryAcquireUpstreamSlot(
+  upstream: string,
+  now = Date.now(),
+): { allowed: boolean; isHalfOpenProbe: boolean } {
+  const state = getCircuitState(upstream, now)
+  const rec = getCircuit(upstream)
+  if (state === 'CLOSED') {
+    return { allowed: true, isHalfOpenProbe: false }
+  }
+  if (state === 'OPEN') {
+    return { allowed: false, isHalfOpenProbe: false }
+  }
   if (!rec.halfOpenInFlight) {
     rec.halfOpenInFlight = true
-    return true
+    rec.halfOpenStartedAtMs = now
+    return { allowed: true, isHalfOpenProbe: true }
   }
-  return false
+  return { allowed: false, isHalfOpenProbe: false }
+}
+
+/**
+ * 归还 HALF_OPEN 单飞探测位（用于中性客户端 4xx 或异常未结算路径，防止死锁）
+ */
+export function releaseHalfOpenProbe(upstream: string): void {
+  const rec = getCircuit(upstream)
+  if (rec.state === 'HALF_OPEN' && rec.halfOpenInFlight) {
+    rec.halfOpenInFlight = false
+    rec.halfOpenStartedAtMs = 0
+  }
 }
 
 export function recordUpstreamSuccess(upstream: string): void {
@@ -112,6 +156,7 @@ export function recordUpstreamSuccess(upstream: string): void {
   rec.state = 'CLOSED'
   rec.consecutiveFailures = 0
   rec.halfOpenInFlight = false
+  rec.halfOpenStartedAtMs = 0
   rec.windowEvents.push({ ts: now, ok: true })
   pruneWindow(rec, now)
 }
@@ -130,6 +175,7 @@ export function recordUpstreamFailure(upstream: string): boolean {
     rec.state = 'OPEN'
     rec.openedAtMs = now
     rec.halfOpenInFlight = false
+    rec.halfOpenStartedAtMs = 0
     return true
   }
 
@@ -141,6 +187,7 @@ export function recordUpstreamFailure(upstream: string): boolean {
     rec.state = 'OPEN'
     rec.openedAtMs = now
     rec.halfOpenInFlight = false
+    rec.halfOpenStartedAtMs = 0
     return true
   }
   return false
@@ -154,8 +201,8 @@ function pruneWindow(rec: CircuitRecord, now: number): void {
 }
 
 /**
- * Rendezvous Hash（最高随机权重一致性哈希）
- * 对所有候选上游按 hash(sessionKey + ":" + upstream) 降序排列：
+ * 等权 Rendezvous Hash（HRW，不含异构节点权重）
+ * 对所有候选上游按 sha256(affinityKey + ":" + upstream) 降序排列：
  * - 同会话永远命中同一首选节点，最大化上游 Prefix KV Cache 命中率
  * - 首选节点熔断 OPEN 时，自动顺延到次优健康节点，且不扰动其他会话的映射
  */

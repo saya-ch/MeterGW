@@ -22,13 +22,14 @@ import {
 import { CacheUnavailableError, getApiKeyCached, getModelConfigCached, type CachedModelConfig } from './cache.js'
 import { estimateTokensWeightedCharset } from './token-estimator.js'
 import {
-  canRouteToUpstream,
   getUpstreamPool,
   isRetryableUpstreamStatus,
   rankUpstreamsByAffinity,
   recordUpstreamFailure,
   recordUpstreamSuccess,
+  releaseHalfOpenProbe,
   shouldCountCircuitFailure,
+  tryAcquireUpstreamSlot,
 } from './upstream-pool.js'
 
 // =========================================================================
@@ -294,10 +295,9 @@ export async function handleOptimizedProxy(
     }
   }
 
-  // 6. Rendezvous Hash 会话亲和排序 + 熔断过滤 + 最多 1 次 Fallback 切换（仅未吐首包前允许）
+  // 6. 等权 Rendezvous Hash 会话亲和排序 + 惰性熔断占位 + 最多 1 次 Fallback 切换（仅未吐首包前允许）
   const affinityKey = extractAffinityKey(request, body, apiKey.tenantId)
   const rankedUpstreams = rankUpstreamsByAffinity(modelCfg.upstreams, affinityKey)
-  const eligibleUpstreams = rankedUpstreams.filter((u) => canRouteToUpstream(u))
 
   const releaseAll = async (httpStatus: number, upstream: string) => {
     const latencyMs = Date.now() - startedAt
@@ -322,24 +322,26 @@ export async function handleOptimizedProxy(
     }).catch(() => {})
   }
 
-  if (eligibleUpstreams.length === 0) {
-    await releaseAll(503, 'circuit_open')
-    return reply.code(503).send({
-      error: { message: 'All upstream nodes are circuit-open', type: 'server_error', code: 'all_upstreams_open' },
-    })
-  }
-
   const abortController = new AbortController()
-  let selectedUpstream = eligibleUpstreams[0]!
+  let selectedUpstream = rankedUpstreams[0] ?? 'circuit_open'
   let upstreamRes: Awaited<ReturnType<ReturnType<typeof getUpstreamPool>['request']>> | null = null
+  let acquiredHalfOpenUpstream: string | null = null
   let lastErrStatus = 502
   let lastErrBody = JSON.stringify({ error: { message: 'All upstream attempts failed', type: 'server_error' } })
   let lastErrContentType = 'application/json'
 
-  const maxAttempts = Math.min(eligibleUpstreams.length, 2)
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const candidate = eligibleUpstreams[attempt]!
+  let attemptsMade = 0
+  const maxAttempts = 2
+  for (const candidate of rankedUpstreams) {
+    if (attemptsMade >= maxAttempts) break
+    // 仅在真正准备请求该候选上游时原子占用 HALF_OPEN 单飞探测位，绝不在外层 filter 提前占位
+    const slot = tryAcquireUpstreamSlot(candidate)
+    if (!slot.allowed) continue
+
+    const attempt = attemptsMade
+    attemptsMade++
     selectedUpstream = candidate
+    const claimedHalfOpen = slot.isHalfOpenProbe
     const pool = getUpstreamPool(candidate)
 
     try {
@@ -355,6 +357,7 @@ export async function handleOptimizedProxy(
 
       if (res.statusCode >= 200 && res.statusCode < 300) {
         upstreamRes = res
+        if (claimedHalfOpen) acquiredHalfOpenUpstream = candidate
         break
       }
 
@@ -370,6 +373,9 @@ export async function handleOptimizedProxy(
           circuitBreakerTripsTotal.inc({ upstream: candidate })
           request.log.warn({ requestId, upstream: candidate, statusCode: res.statusCode }, 'Circuit breaker tripped OPEN')
         }
+      } else if (claimedHalfOpen) {
+        // 中性客户端 4xx（非 429）不计入上游故障，必须归还 HALF_OPEN 单飞探测位防死锁
+        releaseHalfOpenProbe(candidate)
       }
 
       // 4xx（非 429）与 504/524 禁止重试切备（防双倍上游计费）
@@ -387,6 +393,13 @@ export async function handleOptimizedProxy(
     }
   }
 
+  if (attemptsMade === 0) {
+    await releaseAll(503, 'circuit_open')
+    return reply.code(503).send({
+      error: { message: 'All upstream nodes are circuit-open', type: 'server_error', code: 'all_upstreams_open' },
+    })
+  }
+
   if (!upstreamRes) {
     await releaseAll(lastErrStatus, selectedUpstream)
     return reply.code(lastErrStatus).header('content-type', lastErrContentType).send(lastErrBody)
@@ -397,7 +410,18 @@ export async function handleOptimizedProxy(
 
   // 7A. 非流式响应
   if (!isStream) {
-    const json = (await upstreamRes.body.json()) as Record<string, unknown>
+    let json: Record<string, unknown>
+    try {
+      json = (await upstreamRes.body.json()) as Record<string, unknown>
+    } catch (err) {
+      const tripped = recordUpstreamFailure(selectedUpstream)
+      if (tripped) circuitBreakerTripsTotal.inc({ upstream: selectedUpstream })
+      request.log.error({ err, requestId, upstream: selectedUpstream }, 'Failed to read non-stream upstream JSON body')
+      await releaseAll(502, selectedUpstream)
+      return reply.code(502).send({
+        error: { message: 'Upstream returned invalid JSON body', type: 'server_error', code: 'upstream_invalid_json' },
+      })
+    }
     recordUpstreamSuccess(selectedUpstream)
     ttftMs = Date.now() - startedAt
     usage = mergeUsageNonZero(usage, parseUsageObject(json.usage))
@@ -557,12 +581,14 @@ export async function handleOptimizedProxy(
 
   // F8：上游中途断流 -> 全额 RELEASED 退款，不向用户收半截坏响应的钱
   if (endReason === 'upstream_error') {
+    if (acquiredHalfOpenUpstream) releaseHalfOpenProbe(acquiredHalfOpenUpstream)
     await releaseAll(502, selectedUpstream)
     return
   }
 
   // 上游自身正常（含客户端断连与慢客户端背压），标记上游健康
   recordUpstreamSuccess(selectedUpstream)
+  acquiredHalfOpenUpstream = null
 
   // 三级 usage 兜底：客户端中途断连或上游未吐 usage 时，按已转发字节估算结算
   if (usage.promptTokens === 0 && usage.completionTokens === 0 && (fallbackOutputChars > 0 || fallbackToolCallCount > 0)) {
