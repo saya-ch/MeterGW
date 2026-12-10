@@ -1,65 +1,59 @@
-# MeterGW — Multi-tenant LLM API Gateway & Quota Metering Platform
+# MeterGW
 
-面向多租户的高并发 LLM API 网关与配额计费全栈系统，支持 OpenAI `/v1/chat/completions` 与 `/v1/responses` 双协议透明透传（兼容 DeepSeek 思考流 `reasoning_content`、工具调用增量流 `delta.tool_calls` 与 Prompt Cache 折价计费）。
+基于 Node.js 的多租户 LLM 网关基础框架。仅覆盖网关内核：并发转发、计费与容灾；外围业务流程保持最小形态。
 
-## 核心文档
+> **不是开箱即用的计费平台。** 上游适配以 Mock + OpenAI 兼容协议为主，充值 / 支付 / 对账未纳入，RBAC / 审计未展开，接入生产前需按自身业务补齐。
 
-- 架构与失败路径设计：[DESIGN.md](DESIGN.md)
-- 完整性能评测、对照与权衡报告：[BENCHMARKS.md](BENCHMARKS.md)
-- 工程约束与分阶段规范：[AGENT.md](AGENT.md)
+## 核心能力
 
----
+- **流式数据面**：OpenAI `/v1/chat/completions` + `/v1/responses` 双协议透传（兼容 DeepSeek 思考流、工具增量流、Prompt Cache 折价），`undici` 连接池自动 HTTP/2 ALPN，Rendezvous Hash 会话亲和，三层超时。
+- **SSE 容错**：`res.write()` 背压控流 + `drain` + 10s 掐断防 OOM；断连时 `AbortController` 中止上游并记 `499`；首包前切备，首包后只发 SSE error 不再换上游。
+- **计费一致性**：整数微元 `BIGINT` + Lua 原子限流与预扣、租户分片 Stream + 独立 Worker、MySQL 唯一索引幂等账本 + 超时补偿。
+- **三态熔断**：`CLOSED / OPEN / HALF_OPEN`；仅建连失败 / TTFT 超时 / 429 / 5xx / 流中断计入，客户端 4xx / 断连 / 背压超时永不计入。
 
-## 系统架构
+## 快速开始
 
-```mermaid
-flowchart LR
-  C["Client / React Console"] -->|"/v1/* (API Key)"| GW["Fastify Data Plane (Stateless)"]
-  C -->|"/admin/* (JWT + RT)"| CP["Control Plane API"]
-  GW -->|"1. Cache + Lua 原子限流预扣"| R["Redis / Redis Cluster ({t:id})"]
-  GW -->|"2. undici Pool (H2 ALPN) + Rendezvous Hash + 熔断"| U1["Upstream Primary"]
-  GW -->|"Fallback"| U2["Upstream Backup"]
-  GW -->|"3. XADD stream:billing:{s:id%K}"| R
-  R -->|"XREADGROUP (Shard-Isolated)"| W["Dedicated BillingWorker + ReserveReconciler"]
-  W -->|"按租户聚合单事务 + 唯一索引幂等"| M["MySQL 8.4+"]
-  CP --> M
-  CP --> R
-```
-
-### 核心特性
-
-- **高并发流式数据面**：Redis 鉴权与模型缓存（前缀拦截 + `"NULL"` 防穿透 + Singleflight 防击穿 + 吊销主动失效）、`undici` 连接池（HTTPS 自动 HTTP/2 ALPN 多路复用，`3,000` 长流仅占 `30` 条 TLS）、Rendezvous Hash 会话亲和、单上游三态熔断切备、SSE 背压控流防 OOM 与客户端断连 `499` 即时止损。
-- **并发计费与强一致性**：纯整数微元（`BIGINT`）+ 校准后 O(N) 分字符集预扣估算 + Cluster 兼容 `{t:<tenantId>}` Redis Lua 原子限流（O(1) 加权滑动窗口）与预扣；租户分片 Redis Stream + 独立解耦 Worker（`DISABLE_BILLING_WORKER=1`）+ MySQL 唯一索引双闸门幂等账本 + 超时预扣补偿巡检。
-- **控制面与 React 控制台**：多租户自助注册/登录、JWT HS256 双 Token + Redis `GETDEL` 一次性 Refresh Token 轮换与重放家族吊销；前端 `React + TypeScript + Vite + Tailwind CSS + TanStack Query`，内置并发 401 **Promise Singleflight 刷新锁**、50 万行 ICP 游标分页日志看板与 `fetch + ReadableStream + AbortController` SSE Playground。
-
----
-
-## 核心评测摘要（详见 [BENCHMARKS.md](BENCHMARKS.md)）
-
-- **1 vCPU 同算力对照（500-tok / 50-chunk 真实 SSE，200 VU 零错误）**：MeterGW **`599.4 RPS`**（`ΔTTFT +39ms`）vs New API (`GOMAXPROCS=1`) `284.7 RPS`（`ΔTTFT +250ms`），同核吞吐 `2.1x`、首包附加延迟 `1/6`。
-- **真实 5–60s 左偏长流并发**：单核 MeterGW 在 HTTPS HTTP/2 下 **`1,000` 路长流 `0` 报错（TTFT P50/P99 `23/38ms`，RSS `269 MB`，仅占 `10` 条上游 TLS，较 HTTP/1.1 1:1 长连接降 `99%`）**；**`3,000` 路长流 `0` 报错**（HTTP/1.1 下 TTFT P50/P99 `23/100ms`；HTTP/2 下仅占 `30` 条 TLS、RSS `363 MB`、TTFT P50 `27ms` / P99 `2.3s`）。
-- **水平扩展与分片落库**：8 副本 + 3 主分片 Redis Cluster 扩展至 **`10,636 QPS`**（零 `CROSSSLOT`）；租户分片 Stream + 批内并发结算消除行锁争抢，单独立 Worker 持续落库 **`4,719 rows/s`**。
-- **正确性与演进验证**：200 并发抢 10 次预算 **`0` 透支 / `0` 重复扣费**；50 路 156 MB 慢流背压堆增量仅 **`+10.6 MB`**；限流 ZSet → O(1) 单 Key 内存 **`557 KB → 288 B`（-99.95%）**、泊松偏差 **`-2.4%`**；50 万行深分页改写命中 ICP **`369.6 → 1.05 ms`**。
-
----
-
-## 本地快速启动
+需要 Node.js 20+、pnpm、Docker。
 
 ```powershell
-# 1. 启动 MySQL 8.4 + Redis 7
-pnpm infra:up
-
-# 2. 初始化表结构与演示数据（demo@metergw.dev / metergw123，Key: mgw_dev_000000000000000000000001）
-pnpm db:migrate
-pnpm db:seed
-
-# 3. 分别启动双 Mock 上游节点（4801 / 4802）
-pnpm dev:mock-primary
-pnpm dev:mock-backup
-
-# 4. 启动优化模式网关与控制面 API（3800）
-$env:GATEWAY_MODE='optimized'; pnpm dev:server
-
-# 5. 启动 React 控制台（http://localhost:5173）
-pnpm dev:web
+pnpm infra:up                                    # MySQL 8.4 + Redis 7
+pnpm db:migrate && pnpm db:seed                  # 建表 + 演示数据
+pnpm dev:mock-primary                            # Mock 上游 4801
+pnpm dev:mock-backup                             # Mock 上游 4802
+$env:GATEWAY_MODE='optimized'; pnpm dev:server   # 网关 3800
+pnpm dev:web                                     # 控制台 5173
 ```
+
+演示账号 `demo@metergw.dev / metergw123`，Key `mgw_dev_000000000000000000000001`。
+
+```powershell
+curl http://127.0.0.1:3800/v1/chat/completions `
+  -H "Authorization: Bearer mgw_dev_000000000000000000000001" `
+  -H "Content-Type: application/json" `
+  -d '{"model":"mock-gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"ping"}]}'
+```
+
+## 失败路径
+
+| 失败 | 处理 | 计费与熔断 |
+| --- | --- | --- |
+| 建连失败 / TTFT 超时 / 429 / 5xx（未吐首包） | 计入熔断，Backup 重试 1 次；全挂 `503` | 按实扣，全挂全额 `RELEASED` |
+| 已吐 chunk 后断流 | 不再换上游，写 SSE error 后 `end()` | 全额 `RELEASED`，计入熔断 |
+| 客户端断连 | `abort()` 上游，记 `499` | 按已转发 token 结算，**不计入** |
+| 慢客户端背压超时 | 暂停拉流等 `drain`，10s 掐断 | 按已发送 token 结算，**不计入** |
+| 客户端 4xx | 原样透传，禁重试禁切备 | 全额 `RELEASED`，**不计入** |
+
+同一 `request_id` 最多结算一次；Redis 不可用时计费 Fail-Closed 返回 `503`；`actual > reserved` 按实扣减，下次预扣 `402`。
+
+## 评测
+
+- **1 vCPU 同算力（200 VU 零错误）**：`599.4 RPS`（ΔTTFT `+39ms`）vs New API `284.7 RPS`（`+250ms`），吞吐 `2.1x`。
+- **5–60s 长流**：单核 HTTP/2 下 `1,000` 路 `0` 报错仅占 `10` 条 TLS；`3,000` 路 `0` 报错占 `30` 条 TLS。
+- **水平扩展**：8 副本 + 3 主分片 Cluster 达 `10,636 QPS`，独立 Worker 落库 `4,719 rows/s`。
+- **正确性**：200 并发抢 10 次预算 `0` 透支 / `0` 重复扣费；50 路 156 MB 慢流堆增量 `+10.6 MB`。
+
+## 文档
+
+[DESIGN.md](DESIGN.md) 架构与失败路径 · [BENCHMARKS.md](BENCHMARKS.md) 评测口径与实测 · [AGENT.md](AGENT.md) 协作红线
+
+Apache-2.0，详见 [LICENSE](LICENSE)。
