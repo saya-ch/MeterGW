@@ -4,7 +4,7 @@ import type { FastifyInstance } from 'fastify'
 import { prisma } from '../infra/prisma.js'
 import { ensureRedisConnected, redis } from '../infra/redis.js'
 import { invalidateApiKeyCache } from '../gateway/cache.js'
-import { tenantTag } from '../lua/quota-limiter.js'
+import { quotaKey, reserveKey, reservePendingKey } from '../lua/quota-limiter.js'
 import {
   hashPassword,
   issueTokenPair,
@@ -178,8 +178,22 @@ export function registerAdminRoutes(app: FastifyInstance): void {
       }
 
       await ensureRedisConnected()
-      const tag = tenantTag(tenantId)
-      const [redisBalance, redisReserved] = await redis.mget(`${tag}:quota:balance`, `${tag}:quota:reserved`)
+      const redisBalance = await redis.get(quotaKey(tenantId))
+      const pendingReqIds = await redis.zrange(reservePendingKey(tenantId), 0, -1)
+      let pendingTotal = 0n
+      if (pendingReqIds.length > 0) {
+        const pipeline = redis.pipeline()
+        for (const reqId of pendingReqIds) {
+          pipeline.hget(reserveKey(tenantId, reqId), 'reservedMicros')
+        }
+        const rows = await pipeline.exec()
+        for (const row of rows ?? []) {
+          const raw = row?.[1]
+          if (typeof raw === 'string') {
+            pendingTotal += BigInt(raw)
+          }
+        }
+      }
 
       return reply.send({
         user: { id: userId, email, tenantId },
@@ -188,7 +202,7 @@ export function registerAdminRoutes(app: FastifyInstance): void {
           name: tenant.name,
           dbBalanceMicros: tenant.balanceMicros.toString(),
           liveBalanceMicros: redisBalance ?? tenant.balanceMicros.toString(),
-          reservedMicros: redisReserved ?? '0',
+          reservedMicros: pendingTotal.toString(),
           rpmLimit: tenant.rpmLimit,
           tpmLimit: tenant.tpmLimit,
           createdAt: tenant.createdAt.toISOString(),
@@ -215,7 +229,7 @@ export function registerAdminRoutes(app: FastifyInstance): void {
 
       // 若 Redis 已水合该租户余额，同步原子加钱
       await ensureRedisConnected()
-      const balKey = `${tenantTag(tenantId)}:quota:balance`
+      const balKey = quotaKey(tenantId)
       const exists = await redis.exists(balKey)
       if (exists === 1) {
         await redis.incrby(balKey, Number(delta))
